@@ -33,6 +33,8 @@ extension KiaUSAAPIClient {
         // KiaUvoApiUSA.set_charge_limits.
         case .setTargetSOC: "evc/sts"
         case .setChargingSchedule: "" // rejected by `ensureSupported` first
+        case .hornAndLights, .flashLights, .openWindows, .closeWindows, .unlockTrunk:
+            "unsupported"
         }
         return "\(apiURL)\(path)"
     }

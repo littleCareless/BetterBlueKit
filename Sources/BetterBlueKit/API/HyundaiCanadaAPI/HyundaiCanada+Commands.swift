@@ -33,6 +33,8 @@ extension HyundaiCanadaAPIClient {
             return "evc/setsoc"
         case .setChargingSchedule:
             return "" // rejected by `ensureSupported` before it gets here
+        case .hornAndLights, .flashLights, .openWindows, .closeWindows, .unlockTrunk:
+            return ""
         }
     }
 
@@ -51,6 +53,9 @@ extension HyundaiCanadaAPIClient {
             return makeICEClimateBody(options: options, vehicle: vehicle)
 
         case .stopClimate, .startCharge, .stopCharge, .lock, .unlock, .setChargingSchedule:
+            return ["pin": pin]
+
+        case .hornAndLights, .flashLights, .openWindows, .closeWindows, .unlockTrunk:
             return ["pin": pin]
 
         case .setTargetSOC(let acLevel, let dcLevel):

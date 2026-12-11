@@ -21,6 +21,8 @@ extension HyundaiUSAAPIClient {
         case .stopCharge: "ac/v2/evc/charge/stop"
         case .setTargetSOC: "ac/v2/evc/charge/targetsoc/set"
         case .setChargingSchedule: "ac/v2/evc/charge/reserv/set"
+        case .hornAndLights, .flashLights, .openWindows, .closeWindows, .unlockTrunk:
+            "unsupported"
         }
         return "\(baseURL)/\(path)"
     }

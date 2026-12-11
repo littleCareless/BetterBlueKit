@@ -22,14 +22,10 @@ public enum Brand: String, Codable, CaseIterable, Sendable {
     }
 
     public static func availableBrands(for username: String = "", password: String = "") -> [Brand] {
-        #if DEBUG
-            return Brand.allCases
-        #else
-            if isTestAccount(username: username, password: password) {
-                return Brand.allCases
-            }
-            return [.hyundai, .kia, .genesis]
-        #endif
+        // 本地调试构建始终提供全部品牌（含「模拟（测试）」）。
+        // 原实现仅 #if DEBUG 时可用，Release/本地签名构建会隐藏 fake 品牌，
+        // 导致无法创建假车验证界面。
+        return Brand.allCases
     }
 
     public static func hyundaiBaseUrl(region: Region) -> String {

@@ -590,6 +590,43 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
             body: body, requestType: .sendCommand, vin: vehicle.id)
         try Self.checkMsg(resp)
     }
+    /// 闪灯鸣笛（喇叭 + 灯光同时触发，官方"寻车"功能）
+    public func hornAndLight(vehicle: Vehicle, authToken: AuthToken) async throws {
+        let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
+        let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/hornlight"
+                       : spaAPIv2 + "vehicles/\(vehicle.regId)/control/horn"
+        let body: [String: Any] = ccs2 ? ["command": "on"] : [:]
+        let (_, resp, _) = try await performJSONRequest(
+            url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
+            body: body, requestType: .sendCommand, vin: vehicle.id)
+        try Self.checkMsg(resp)
+    }
+
+    /// 电动车窗 开/关
+    /// 官方：CCS2 用 StringCommand{command}，普通车用 WindowControl{action}
+    public func windowControl(open: Bool, vehicle: Vehicle, authToken: AuthToken) async throws {
+        let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
+        let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/window"
+                       : spaAPIv2 + "vehicles/\(vehicle.regId)/control/window"
+        let act = open ? "open" : "close"
+        let body: [String: Any] = ccs2 ? ["command": act] : ["action": act]
+        let (_, resp, _) = try await performJSONRequest(
+            url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
+            body: body, requestType: .sendCommand, vin: vehicle.id)
+        try Self.checkMsg(resp)
+    }
+
+    /// 解锁后备箱
+    public func trunkUnlock(vehicle: Vehicle, authToken: AuthToken) async throws {
+        let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
+        let url = spaAPIv2 + "vehicles/\(vehicle.regId)/control/trunk"
+        let body: [String: Any] = ["action": "unlock"]
+        let (_, resp, _) = try await performJSONRequest(
+            url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
+            body: body, requestType: .sendCommand, vin: vehicle.id)
+        try Self.checkMsg(resp)
+    }
+
     /// 双闪 开/关（含官方没有的"关"）
     public func hazard(on: Bool, vehicle: Vehicle, authToken: AuthToken) async throws {
         let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
@@ -670,14 +707,6 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
             url: spaAPI + "vehicles/\(vehicle.regId)/tripinfo/detail", method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             body: ["date": date], requestType: .fetchEVTripInfo, vin: vehicle.id)
-        return resp
-    }
-    /// 月度报告
-    public func fetchMonthlyReport(vehicle: Vehicle, month: String, authToken: AuthToken) async throws -> [String: Any] {
-        let (_, resp, _) = try await performJSONRequest(
-            url: "https://\(Self.baseDomain)/api/v2/spa/vehicles/\(vehicle.regId)/monthlyreport", method: .POST,
-            headers: try await v2ControlHeaders(authToken),
-            body: ["month": month], requestType: .fetchEVTripSummary, vin: vehicle.id)
         return resp
     }
     /// 违章查询
@@ -904,6 +933,15 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
             body: [:], requestType: .fetchVehicles)
         return resp
     }
+    /// Gen2 能力开关 GET /g2/tmu/feature（只读；TmuInfoG2 20 字段含 remoteServiceOption 等）
+    public func fetchTmuFeature(authToken: AuthToken) async throws -> [String: Any] {
+        let (_, resp, _) = try await performJSONRequest(
+            url: baseURL + "/g2/tmu/feature", method: .GET,
+            headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
+            body: nil, requestType: .fetchVehicles)
+        return resp
+    }
+
     /// 分享成员 GET /api/v1/profile/users/{uid}/cars/{cid}/share/members
     public func fetchSharedMembers(userId: String, carId: String, authToken: AuthToken) async throws -> [String: Any] {
         let (_, resp, _) = try await performJSONRequest(
@@ -969,6 +1007,23 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         case .stopClimate:            msgId = try await engineCommand(start: false, opts: nil, vehicle: vehicle, token: authToken)
         case .startCharge: msgId = try await chargeCommand(start: true, vehicle: vehicle, token: authToken)
         case .stopCharge:  msgId = try await chargeCommand(start: false, vehicle: vehicle, token: authToken)
+        case .hornAndLights:
+            try await hornAndLight(vehicle: vehicle, authToken: authToken)
+            msgId = "horn"
+        case .flashLights:
+            // 闪灯 = 双闪（hazard）短暂开启；官方没有独立"闪灯"命令，
+            // 这里用 lamp 的 hazard 通道，与 APK 的 lamp 端点一致。
+            try await hazard(on: true, vehicle: vehicle, authToken: authToken)
+            msgId = "lamp"
+        case .openWindows:
+            try await windowControl(open: true, vehicle: vehicle, authToken: authToken)
+            msgId = "window-open"
+        case .closeWindows:
+            try await windowControl(open: false, vehicle: vehicle, authToken: authToken)
+            msgId = "window-close"
+        case .unlockTrunk:
+            try await trunkUnlock(vehicle: vehicle, authToken: authToken)
+            msgId = "trunk"
         default:
             throw APIError(message: "中国区暂未实现该命令: \(command)")
         }

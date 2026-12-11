@@ -85,6 +85,8 @@ extension EuropeCCSPClient {
             ])
         case .setChargingSchedule:
             return ("", [:]) // rejected in `sendCommand` before it gets here
+        case .hornAndLights, .flashLights, .openWindows, .closeWindows, .unlockTrunk:
+            return ("", [:]) // 中国区特有命令；本区域不支持
         }
     }
 

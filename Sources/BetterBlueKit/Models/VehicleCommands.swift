@@ -18,6 +18,18 @@ public enum VehicleCommand: Sendable {
     /// times) stays as it is. Only clients declaring `.chargingSchedule`
     /// support it.
     case setChargingSchedule(ChargingSchedule.OffPeakWindow)
+
+    // MARK: 中国区独有控车能力
+    /// 闪灯 + 鸣笛（寻车）
+    case hornAndLights
+    /// 闪灯（双闪）
+    case flashLights
+    /// 车窗打开
+    case openWindows
+    /// 车窗关闭
+    case closeWindows
+    /// 解锁后备箱
+    case unlockTrunk
 }
 
 public struct ClimateOptions: Codable, Equatable, Sendable {
