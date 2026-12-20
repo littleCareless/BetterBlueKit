@@ -17,7 +17,7 @@ struct HTTPLoggingTests {
     @Test("HTTPRequestType all cases")
     func testHTTPRequestTypeAllCases() {
         let allCases = HTTPRequestType.allCases
-        #expect(allCases.count == 10)
+        #expect(allCases.count == 15)
         #expect(allCases.contains(.login))
         #expect(allCases.contains(.fetchVehicles))
         #expect(allCases.contains(.fetchVehicleStatus))
@@ -496,5 +496,55 @@ struct HTTPLoggingTests {
         #expect(log.responseHeaders.isEmpty)
         #expect(log.responseBody == "")
         #expect(log.isSuccess == true)
+    }
+}
+
+private final class LogFixture: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        if url.path == "/offline" || url.path == "/cancel" {
+            client?.urlProtocol(self, didFailWithError: URLError(url.path == "/cancel" ? .cancelled : .notConnectedToInternet))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: url.path == "/bad" ? 403 : 200,
+                                       httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("private".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+extension HTTPLoggingTests {
+    @Test @MainActor func directTransportLogsOnceWithoutSecrets() async throws {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [HTTPLog] = []
+            func append(_ log: HTTPLog) { lock.withLock { entries.append(log) } }
+            var logs: [HTTPLog] { lock.withLock { entries } }
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [LogFixture.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let recorder = Recorder()
+        let id = UUID()
+        for path in ["/api/v1/apps/dkc/dkcsa/data/owner/private/private/sharekey", "/bad", "/offline", "/cancel"] {
+            var request = URLRequest(url: URL(string: "https://example.invalid" + path + "?token=private")!)
+            request.httpMethod = "POST"
+            request.httpBody = Data("private".utf8)
+            request.setValue("private", forHTTPHeaderField: "controlToken")
+            _ = try? await DirectHTTPLog.data(for: request, account: id, type: .bluetoothKey,
+                                             destination: { recorder.append($0) }, session: session)
+        }
+        let logs = recorder.logs
+        #expect(logs.map(\.responseStatus) == [200, 403, nil, nil])
+        #expect(logs.allSatisfy { $0.accountId == id && $0.method == "POST" })
+        #expect(logs.last?.error == "已取消")
+        #expect(logs.filter { $0.error != nil }.count == 2)
+        let encoded = try JSONEncoder().encode(logs)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("private"))
     }
 }

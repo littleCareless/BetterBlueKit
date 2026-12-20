@@ -38,8 +38,8 @@ struct MeasurementsTests {
 
     @Test("Distance Units display properties")
     func testDistanceUnitsDisplayProperties() {
-        #expect(Distance.Units.miles.displayName == "Miles")
-        #expect(Distance.Units.kilometers.displayName == "Kilometers")
+        #expect(Distance.Units.miles.displayName == "英里")
+        #expect(Distance.Units.kilometers.displayName == "公里")
 
         #expect(Distance.Units.miles.abbreviation == "mi")
         #expect(Distance.Units.kilometers.abbreviation == "km")
@@ -139,8 +139,8 @@ struct MeasurementsTests {
 
     @Test("Temperature Units display properties")
     func testTemperatureUnitsDisplayProperties() {
-        #expect(Temperature.Units.fahrenheit.displayName == "Fahrenheit")
-        #expect(Temperature.Units.celsius.displayName == "Celsius")
+        #expect(Temperature.Units.fahrenheit.displayName == "华氏")
+        #expect(Temperature.Units.celsius.displayName == "摄氏")
 
         #expect(Temperature.Units.fahrenheit.symbol == "°F")
         #expect(Temperature.Units.celsius.symbol == "°C")

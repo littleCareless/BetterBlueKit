@@ -17,6 +17,8 @@ import Foundation
 @MainActor
 public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
 
+    public internal(set) var latestQuota: KiaQuota?
+
     // MARK: - 常量（中国区 Kia）
     // 来自我们 APK 资源 AppConfigAuthClientId（与 Python SDK 完全一致）
     static let serviceId = "9d5df92a-06ae-435f-b459-8304f2efcc67"   // ccsp-service-id = client_id
@@ -59,7 +61,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
 
     // 会话级状态（对应 Python self._uars_state）
     /// UARS 会话 token（与 ccsp accessToken 是不同凭证）—— 存 Keychain
-    private var uarsToken: String? {
+    var uarsToken: String? {
         get { ChinaCredentialStore.shared.string(for: .uarsToken) }
         set { ChinaCredentialStore.shared.set(newValue, for: .uarsToken) }
     }
@@ -69,12 +71,16 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         set { ChinaCredentialStore.shared.set(newValue, for: .tokenCode) }
     }
     /// 已注册设备 ID（服务端要求每次业务请求带 ccsp-device-id；必须持久化，否则重启后 4002）
+    // The generic implementation creates a local UUID, which CCSP rejects.
+    public override func registerDevice() async throws -> String? {
+        currentDeviceId.isEmpty ? nil : currentDeviceId
+    }
+
     private var _currentDeviceId: String = ""
-    private var currentDeviceId: String {
+    var currentDeviceId: String {
         get {
             if !_currentDeviceId.isEmpty { return _currentDeviceId }
-            _currentDeviceId = ChinaCredentialStore.shared.string(for: .deviceId) ?? ""
-            return _currentDeviceId
+            return configuration.deviceId ?? ChinaCredentialStore.shared.string(for: .deviceId) ?? ""
         }
         set {
             _currentDeviceId = newValue
@@ -112,6 +118,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         }
     }
     private var currentPhoneNo: String = ""
+    private var cachedApplicationToken: AuthToken?
 
     /// 注入现成 access_token（已有会话时跳过登录，直接调业务接口）
     public func injectToken(_ jwt: String, deviceId: String = "") {
@@ -149,6 +156,13 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                     throw APIError(message: "登录已过期，请重新使用官方账号登录")
                 }
             }
+        }
+        return try await loginWithCredentials()
+    }
+
+    private func loginWithCredentials() async throws -> AuthToken {
+        guard !password.isEmpty else {
+            throw APIError(message: "登录已过期，请重新使用官方账号登录", errorType: .invalidCredentials)
         }
         let isSmsCode = password.count == 6 && password.allSatisfy { $0.isNumber }
         if isSmsCode {
@@ -199,7 +213,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         }
         self.uarsToken = data["uarsToken"] as? String
         self.tokenCode = data["tokenCode"] as? String
-        let expiresIn = (ccsp["expiresIn"] as? Int) ?? 21600   // 6h
+        let expiresIn = Int(String(describing: ccsp["expiresIn"] ?? "")) ?? 21600   // 6h
         let tokenType = (ccsp["tokenType"] as? String) ?? "Bearer"
         let refresh = (ccsp["refreshToken"] as? String) ?? ""
 
@@ -207,6 +221,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         let deviceId = try await registerDeviceWith(token: "\(tokenType) \(access)")
         self.currentDeviceId = deviceId
         self.currentPhoneNo = username
+        bindRenewal(data, uuid: deviceUuid, access: "\(tokenType) \(access)")
 
         return AuthToken(accessToken: "\(tokenType) \(access)",
                          refreshToken: refresh,
@@ -215,10 +230,10 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
 
     /// WebView 登录拿到 OAuth code（或 redirectUrl）后：换 token bundle → 注册设备 → AuthToken
     /// 供 KiaLoginWebView 在拦截到 loginCallback.do(code=..) 后调用
-    public func loginWithWebCode(_ code: String) async throws -> AuthToken {
+    public func loginWithWebCode(_ code: String, loginUUID: String? = nil) async throws -> AuthToken {
         // 若传入的是整条回调 URL（兜底），直接走 UARS bundle
         if code.hasPrefix("http") && code.contains("loginCallback.do") {
-            return try await finishFromRedirect(code)
+            return try await finishFromRedirect(code, loginUUID: loginUUID)
         }
         // 用 code 走标准 OAuth token 端点（Basic Auth）
         let basic = Self.base64("\(Self.serviceId):\(Self.secretID)")
@@ -233,12 +248,12 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         guard let access = json["access_token"] as? String else {
             // 兜底：若返回 redirectUrl，走 UARS bundle
             if let redirectURL = json["redirectUrl"] as? String {
-                return try await finishFromRedirect(redirectURL)
+                return try await finishFromRedirect(redirectURL, loginUUID: loginUUID)
             }
             throw APIError(message: "换取 token 失败(code=\(code)): \(json) HTTP\(resp.statusCode)")
         }
         let tt = (json["token_type"] as? String) ?? "Bearer"
-        let exp = (json["expires_in"] as? Int) ?? 21600
+        let exp = Int(String(describing: json["expires_in"] ?? "")) ?? 21600
         let refresh = (json["refresh_token"] as? String) ?? ""
         self.currentDeviceId = try await registerDeviceWith(token: "\(tt) \(access)")
         return AuthToken(accessToken: "\(tt) \(access)", refreshToken: refresh,
@@ -246,7 +261,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
     }
 
     /// 直接吃 JS bridge 传来的 bundle JSON（官方 Web 页 CommonResult/LoginResult 的载荷）
-    public func finishFromBundleJSON(_ jsonString: String) async throws -> AuthToken {
+    public func finishFromBundleJSON(_ jsonString: String, loginUUID: String? = nil) async throws -> AuthToken {
         guard let data = jsonString.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw APIError(message: "bridge payload 不是合法 JSON")
@@ -269,15 +284,16 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         self.uarsToken = dataObj["uarsToken"] as? String
         self.tokenCode = dataObj["tokenCode"] as? String
         let tt = (ccsp["tokenType"] as? String) ?? "Bearer"
-        let exp = (ccsp["expiresIn"] as? Int) ?? 21600
+        let exp = Int(String(describing: ccsp["expiresIn"] ?? "")) ?? 21600
         let refresh = (ccsp["refreshToken"] as? String) ?? ""
         self.currentDeviceId = try await registerDeviceWith(token: "\(tt) \(access)")
+        bindRenewal(dataObj, uuid: loginUUID, access: "\(tt) \(access)")
         return AuthToken(accessToken: "\(tt) \(access)", refreshToken: refresh,
                          expiresAt: Date().addingTimeInterval(TimeInterval(exp)))
     }
 
     /// 直接用回调页 HTML 解析 token bundle（WebView 路径；保留 WebView cookie，最稳）
-    public func finishFromRedirectHTML(_ html: String) async throws -> AuthToken {
+    public func finishFromRedirectHTML(_ html: String, loginUUID: String? = nil) async throws -> AuthToken {
         let bundle = try Self.extractUARSBundle(html)
         guard let data = bundle["data"] as? [String: Any],
               let ccsp = data["ccspToken"] as? [String: Any],
@@ -287,30 +303,18 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         self.uarsToken = data["uarsToken"] as? String
         self.tokenCode = data["tokenCode"] as? String
         let tt = (ccsp["tokenType"] as? String) ?? "Bearer"
-        let exp = (ccsp["expiresIn"] as? Int) ?? 21600
+        let exp = Int(String(describing: ccsp["expiresIn"] ?? "")) ?? 21600
         let refresh = (ccsp["refreshToken"] as? String) ?? ""
         self.currentDeviceId = try await registerDeviceWith(token: "\(tt) \(access)")
+        bindRenewal(data, uuid: loginUUID, access: "\(tt) \(access)")
         return AuthToken(accessToken: "\(tt) \(access)", refreshToken: refresh,
                          expiresAt: Date().addingTimeInterval(TimeInterval(exp)))
     }
 
     /// 跟随 UARS redirectUrl → HTML 内嵌 token bundle（与 login Step4 同逻辑）
-    public func finishFromRedirect(_ redirectURL: String) async throws -> AuthToken {
+    public func finishFromRedirect(_ redirectURL: String, loginUUID: String? = nil) async throws -> AuthToken {
         let (htmlData, _) = try await performRequest(url: redirectURL, headers: ["User-Agent": Self.userAgent], requestType: .login)
-        let bundle = try Self.extractUARSBundle(String(data: htmlData, encoding: .utf8) ?? "")
-        guard let data = bundle["data"] as? [String: Any],
-              let ccsp = data["ccspToken"] as? [String: Any],
-              let access = ccsp["accessToken"] as? String else {
-            throw APIError(message: "UARS callback 未返回 token bundle")
-        }
-        self.uarsToken = data["uarsToken"] as? String
-        self.tokenCode = data["tokenCode"] as? String
-        let tt = (ccsp["tokenType"] as? String) ?? "Bearer"
-        let exp = (ccsp["expiresIn"] as? Int) ?? 21600
-        let refresh = (ccsp["refreshToken"] as? String) ?? ""
-        self.currentDeviceId = try await registerDeviceWith(token: "\(tt) \(access)")
-        return AuthToken(accessToken: "\(tt) \(access)", refreshToken: refresh,
-                         expiresAt: Date().addingTimeInterval(TimeInterval(exp)))
+        return try await finishFromRedirectHTML(String(decoding: htmlData, as: UTF8.self), loginUUID: loginUUID)
     }
 
     static func base64(_ s: String) -> String { Data(s.utf8).base64EncodedString() }
@@ -319,30 +323,113 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
     /// 用 refresh_token 走标准 OAuth 换发
     private func refreshWithToken(_ rt: String) async throws -> AuthToken {
         let basic = Self.base64("\(Self.serviceId):\(Self.secretID)")
-        let body = "grant_type=refresh_token&refresh_token=\(rt)"
+        let formValueCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard let encoded = rt.addingPercentEncoding(withAllowedCharacters: formValueCharacters) else {
+            throw APIError(message: "refresh_token 编码失败")
+        }
+        let body = "grant_type=refresh_token&refresh_token=\(encoded)"
         var req = URLRequest(url: URL(string: baseURL + "/api/v1/user/oauth2/token")!)
         req.httpMethod = "POST"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 15
         req.setValue("Basic \(basic)", forHTTPHeaderField: "Authorization")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data(body.utf8)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await DirectHTTPLog.data(for: req, account: accountId, type: .login, destination: logSink, session: urlSession)
+        await KiaResponseArchive.shared.record(data, resp, request: req, account: accountId)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let access = obj["access_token"] as? String else {
+              let access = obj["access_token"] as? String, !access.isEmpty else {
             throw APIError(message: "refresh_token 换发失败")
         }
         let tt = (obj["token_type"] as? String) ?? "Bearer"
-        let exp = (obj["expires_in"] as? Int) ?? 21600
+        let exp = Int(String(describing: obj["expires_in"] ?? "")) ?? 21600
         return AuthToken(accessToken: "\(tt) \(access)",
                          refreshToken: (obj["refresh_token"] as? String) ?? rt,
                          expiresAt: Date().addingTimeInterval(TimeInterval(exp)))
     }
 
+    // Web login and subsequent launches use different clients. Restore only an
+    // exact session match, never combine a login UUID with another user's JWT.
+    struct Renewal: Codable {
+        let uuid: String
+        let jwt: String
+        var access: String
+    }
+
+    var renewalStore = ChinaCredentialStore.shared
+    private var renewal: Renewal? {
+        didSet {
+            guard let renewal, let data = try? JSONEncoder().encode(renewal) else { return }
+            renewalStore.set(String(decoding: data, as: UTF8.self), for: .renewalSession)
+        }
+    }
+
+    private func restoreRenewal(for token: AuthToken) {
+        guard !token.accessToken.isEmpty, renewal?.access != token.accessToken,
+              let value = renewalStore.stringRaw(for: .renewalSession),
+              let saved = try? JSONDecoder().decode(Renewal.self, from: Data(value.utf8)),
+              saved.access == token.accessToken else { return }
+        renewal = saved
+    }
+
+    private func bindRenewal(_ bundle: [String: Any], uuid: String?, access: String) {
+        renewal = nil
+        guard let uuid, UUID(uuidString: uuid) != nil, let jwt = bundle["uarsToken"] as? String,
+              !jwt.isEmpty, jwt.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return }
+        renewal = Renewal(uuid: uuid, jwt: jwt, access: access)
+    }
+
+    func renewUARS(uuid: String, jwt: String) async throws -> AuthToken {
+        guard let url = URL(string: uarsBase + "/join/common/refreshToken.do") else {
+            throw APIError(message: "账号续期地址无效")
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.setValue("K", forHTTPHeaderField: "code")
+        request.setValue(uuid, forHTTPHeaderField: "device-uuid")
+        request.setValue(jwt, forHTTPHeaderField: "uars-token")
+        let (data, response) = try await DirectHTTPLog.data(for: request, account: accountId, type: .login, destination: logSink, session: urlSession, delegate: HandoffNoRedirects())
+        await KiaResponseArchive.shared.record(data, response, request: request, account: accountId)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["retCode"] as? String == "S", root["resCode"] as? String == "0000",
+              let fields = root["data"] as? [String: Any],
+              let access = fields["accessToken"] as? String, !access.isEmpty,
+              let refresh = fields["refreshToken"] as? String, !refresh.isEmpty,
+              let type = fields["tokenType"] as? String, type.lowercased() == "bearer",
+              let lifetime = fields["expiresIn"], let seconds = Int(String(describing: lifetime)), seconds > 0 else {
+            throw APIError(message: "未确认账号续期成功")
+        }
+        return AuthToken(accessToken: "Bearer " + access, refreshToken: refresh,
+                         expiresAt: Date().addingTimeInterval(TimeInterval(seconds)))
+    }
+
     public func refresh(authToken: AuthToken) async throws -> AuthToken {
+        restoreRenewal(for: authToken)
         // 优先标准 refresh_token 换发
         if !authToken.refreshToken.isEmpty {
-            if let t = try? await refreshWithToken(authToken.refreshToken) { return t }
+            do {
+                let fresh = try await refreshWithToken(authToken.refreshToken)
+                if renewal?.access == authToken.accessToken { renewal?.access = fresh.accessToken }
+                return fresh
+            } catch is APIError {
+                // A rejected refresh grant can still have a valid paired UARS session.
+            }
         }
+        try Task.checkCancellation()
+        if let session = renewal, session.access == authToken.accessToken {
+            do {
+                let fresh = try await renewUARS(uuid: session.uuid, jwt: session.jwt)
+                guard renewal?.access == session.access else { throw CancellationError() }
+                renewal?.access = fresh.accessToken
+                return fresh
+            } catch is APIError {
+                // Continue with silent sign-in only after an explicit rejection.
+            }
+        }
+        try Task.checkCancellation()
         do {
             let (_, resp, _) = try await performJSONRequest(
                 url: baseURL + "/api/v1/user/silentsignin", method: .POST,
@@ -360,14 +447,18 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
             }
             self.uarsToken = data["uarsToken"] as? String
             self.tokenCode = data["tokenCode"] as? String
-            let expiresIn = (ccsp["expiresIn"] as? Int) ?? 21600
+            let expiresIn = Int(String(describing: ccsp["expiresIn"] ?? "")) ?? 21600
             let tt = (ccsp["tokenType"] as? String) ?? "Bearer"
+            if let session = renewal, session.access == authToken.accessToken {
+                bindRenewal(data, uuid: session.uuid, access: "\(tt) \(access)")
+            }
             return AuthToken(accessToken: "\(tt) \(access)",
                              refreshToken: (ccsp["refreshToken"] as? String) ?? authToken.refreshToken,
                              expiresAt: Date().addingTimeInterval(TimeInterval(expiresIn)))
         } catch {
             // 回退完整登录（需有账号密码）
-            return try await login()
+            try Task.checkCancellation()
+            return try await loginWithCredentials()
         }
     }
 
@@ -399,7 +490,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         if let rc = resp["retCode"] as? String, rc != "S" && rc != "0" {
             throw APIError(message: "验证码校验失败: \(resp)")
         }
-        // 2) 之后的 token 获取同标准流程（UARS callback）。若验码响应含 redirectUrl 直接换，否则走完整 login
+        // 验码响应必须能完成 UARS 回调，不重复提交一次性验证码。
         if let redirectURL = resp["redirectUrl"] as? String {
             let (htmlData, _) = try await performRequest(url: redirectURL, headers: ["User-Agent": Self.userAgent], requestType: .login)
             let bundle = try Self.extractUARSBundle(String(data: htmlData, encoding: .utf8) ?? "")
@@ -407,7 +498,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                let ccsp = data["ccspToken"] as? [String: Any],
                let access = ccsp["accessToken"] as? String {
                 let tt = (ccsp["tokenType"] as? String) ?? "Bearer"
-                let exp = (ccsp["expiresIn"] as? Int) ?? 21600
+                let exp = Int(String(describing: ccsp["expiresIn"] ?? "")) ?? 21600
                 self.currentDeviceId = try await registerDeviceWith(token: "\(tt) \(access)")
                 self.currentPhoneNo = phone
                 return AuthToken(accessToken: "\(tt) \(access)",
@@ -415,9 +506,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                                  expiresAt: Date().addingTimeInterval(TimeInterval(exp)))
             }
         }
-        // 兜底：用手机号当 username 走密码登录（部分账号验码后直接可 signin）
-        self.currentPhoneNo = phone
-        return try await login()
+        throw APIError(message: "验证码登录未返回有效会话，请重新登录")
     }
 
     static func appInfo() -> [String: Any] {
@@ -474,12 +563,10 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         ]
         var headers = businessHeaders(deviceId: nil, token: "Bearer \(authToken.accessToken)")
         headers["ccsp-application-id"] = Self.appIdSDKAlt   // iOS 通道专用 appId
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: spaAPI + "notifications/register", method: .POST,
             headers: headers, body: payload, requestType: .login)
-        if (resp["retCode"] as? String) == "F" {
-            throw APIError(message: "APNs 注册失败: \(resp)")
-        }
+        try Self.requireCommandSuccess(resp, status: http.statusCode)
         guard let msg = resp["resMsg"] as? [String: Any], let did = msg["deviceId"] as? String else {
             throw APIError(message: "APNs 注册无 deviceId")
         }
@@ -487,6 +574,35 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
     }
 
     // MARK: - 车辆列表（GET /api/v1/spa/vehicles）
+    /// Check binding before onboarding. Only an explicit successful empty array means unbound.
+    public func hasBoundCars(authToken: AuthToken) async throws -> Bool {
+        guard let uid = Self.jwtClaims(authToken.accessToken)["uid"] as? String,
+              !uid.isEmpty, uid.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
+                  || (97...122).contains($0) || $0 == 45 || $0 == 95 }) else {
+            throw APIError(message: "登录信息缺少有效的用户标识，请重新登录。")
+        }
+        let (_, response, http) = try await performJSONRequest(
+            url: baseURL + "/api/v1/profile/users/\(uid)/cars",
+            headers: chinaUserHeaders(authToken), requestType: .fetchVehicles)
+        guard http.statusCode == 200, Self.validListResponse(response),
+              let cars = response["cars"] as? [[String: Any]] else {
+            throw APIError(message: "无法确认车辆绑定状态，请稍后重新检查。")
+        }
+        return !cars.isEmpty
+    }
+
+    public func fetchBoundVehicles(authToken: AuthToken) async throws -> [Vehicle] {
+        guard try await hasBoundCars(authToken: authToken) else { return [] }
+        return try await fetchVehicles(authToken: authToken)
+    }
+
+    private static func validListResponse(_ response: [String: Any]) -> Bool {
+        if let code = response["errCode"], !(code is NSNull),
+           !["", "0", "0000"].contains(String(describing: code)) { return false }
+        if let code = response["retCode"] { return code as? String == "S" }
+        return true
+    }
+
     public func fetchVehicles(authToken: AuthToken) async throws -> [Vehicle] {
         // 中国区车辆列表: GET /api/v1/vehicles → resMsg/vehicles: [CCSPCarInfo/CCSPCar/NewCarInfo]
         // 兼容 base_url 两种：CCSP_ACCOUNT 下 /api/v1/vehicles
@@ -502,32 +618,38 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                     (resp["resMsg"] as? [String: Any])?["cars"] as? [[String: Any]]] {
             if let arr = arr, !arr.isEmpty { list = arr; break }
         }
-        if list.isEmpty { self.lastRawResponse = resp; return [] }
+        // Detail errors must never remove persisted vehicles or imply an unbound account.
+        guard Self.validListResponse(resp), !list.isEmpty, list.allSatisfy({ row in
+            (row["vin"] as? String).flatMap(Self.handoffIdentifier) != nil &&
+                (Self.handoffIdentifier(row["carId"]) ?? Self.handoffIdentifier(row["vehicleId"])) != nil
+        }) else {
+            throw APIError(message: "暂时无法获取车辆详情，请稍后重试。")
+        }
         return list.map { e in
-            let type = (e["fuelType"] as? String) ?? (e["type"] as? String) ?? ""
-            let fuel: FuelType = switch type.uppercased() {
-            case "EV", "ELECTRIC": .electric
-            case "PHEV", "PE": .phev
-            default: .gas
-            }
             // CCS2 标志优先从 tmuInfo 取(权威), 兜底顶层
             let tmu = e["tmuInfo"] as? [String: Any]
             let ccs2 = (tmu?["ccuCCS2ProtocolSupport"] as? Int)
                     ?? (e["ccuCCS2ProtocolSupport"] as? Int)
                     ?? (e["ccs2ProtocolSupport"] as? Int) ?? 0
             let odo = (e["odometer"] as? [String: Any])?["value"] as? Double ?? 0
-            return Vehicle(
+            let nickname = e["nickname"] as? String ?? ""
+            let name = (e["vehicleName"] as? String) ?? (e["carName"] as? String) ?? nickname
+            var vehicle = Vehicle(
                 vin: (e["vin"] as? String) ?? "",
-                regId: (e["carId"] as? String) ?? (e["vehicleId"] as? String) ?? "",
-                model: (e["vehicleName"] as? String) ?? (e["carName"] as? String) ?? (e["nickname"] as? String) ?? "",
+                regId: Self.handoffIdentifier(e["carId"]) ?? Self.handoffIdentifier(e["vehicleId"]) ?? "",
+                model: name,
                 accountId: configuration.accountId,
-                fuelType: fuel,
+                fuelType: .gas,
                 generation: 2,
                 odometer: Distance(length: odo, units: .kilometers),
                 vehicleKey: (e["vehicleKey"] as? String) ?? (e["carId"] as? String) ?? (e["vehicleId"] as? String),
                 marketOptions: .kiaEurope(ccs2Supported: ccs2 != 0),
                 modelYear: Int((e["modelYear"] as? String) ?? "") ?? nil)
+            vehicle.bleFunc = (e["detailInfo"] as? [String: Any])?["bleFunc"] as? String
+            vehicle.nicknamePlate = VehicleProfile.nicknamePlate(nickname)
+            return vehicle
         }
+
     }
 
     // MARK: - 首次运行诊断（真机一次跑，暴露真实 resMsg 结构）
@@ -557,27 +679,24 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
 
     /// 单独锁门（官方 UI 只用组合 lockUnlock）
     public func doorLock(authToken: AuthToken) async throws {
-        let (_, resp, _) = try await performJSONRequest(
+        _ = try await performJSONRequest(
             url: baseURL + "/api/v1/sbs-control/rdo/door/off/phone/ccsp", method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             body: ["phoneNo": currentPhoneNo], requestType: .sendCommand)
-        try Self.checkMsg(resp)
     }
     /// 单独解锁
     public func doorUnlock(authToken: AuthToken) async throws {
-        let (_, resp, _) = try await performJSONRequest(
+        _ = try await performJSONRequest(
             url: baseURL + "/api/v1/sbs-control/rdo/door/on/phone/ccsp", method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             body: ["phoneNo": currentPhoneNo], requestType: .sendCommand)
-        try Self.checkMsg(resp)
     }
     /// 电动滑门 PSD 开/关（MPV/SUV）
     public func slidingDoor(open: Bool, authToken: AuthToken) async throws {
-        let (_, resp, _) = try await performJSONRequest(
+        _ = try await performJSONRequest(
             url: baseURL + "/api/v1/sbs-control/rpsd/\(open ? "open" : "close")/phone/ccsp", method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             body: ["phoneNo": currentPhoneNo], requestType: .sendCommand)
-        try Self.checkMsg(resp)
     }
     /// 车灯开/关（CCS2 用 StringCommand，普通车无 body）
     public func light(on: Bool, vehicle: Vehicle, authToken: AuthToken) async throws {
@@ -585,50 +704,62 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/light"
                        : spaAPIv2 + "vehicles/\(vehicle.regId)/control/light"
         let body: [String: Any] = ccs2 ? ["command": on ? "on" : "off"] : [:]
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
             body: body, requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
+        _ = try Self.acceptedIdentifier(resp, status: http.statusCode)
     }
     /// 闪灯鸣笛（喇叭 + 灯光同时触发，官方"寻车"功能）
-    public func hornAndLight(vehicle: Vehicle, authToken: AuthToken) async throws {
-        let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
+    @discardableResult
+    public func hornAndLight(vehicle: Vehicle, authToken: AuthToken, lowBeam: Bool = false) async throws -> String {
+        var ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
+        if lowBeam {
+            let profile = try await fetchVehicleProfile(vehicle: vehicle, authToken: authToken)
+            let options = profile.vehicleOption["tmuInfo"]?.objectValue?["remoteServiceOption"]?.objectValue
+            guard options?["remoteLightControlOption"]?.stringValue == "0" else {
+                throw APIError(message: "当前车辆未开通近光灯鸣笛", errorType: .featureNotSupported)
+            }
+            ccs2 = profile.ccs2Supported ?? ccs2
+        }
         let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/hornlight"
                        : spaAPIv2 + "vehicles/\(vehicle.regId)/control/horn"
-        let body: [String: Any] = ccs2 ? ["command": "on"] : [:]
-        let (_, resp, _) = try await performJSONRequest(
+        let body: [String: Any] = ccs2 ? ["command": lowBeam ? "lowbeam" : "on"] : [:]
+        let (_, resp, http) = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
             body: body, requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
+        return try Self.acceptedIdentifier(resp, status: http.statusCode)
     }
 
     /// 电动车窗 开/关
     /// 官方：CCS2 用 StringCommand{command}，普通车用 WindowControl{action}
-    public func windowControl(open: Bool, vehicle: Vehicle, authToken: AuthToken) async throws {
+    @discardableResult
+    public func windowControl(open: Bool, vehicle: Vehicle, authToken: AuthToken) async throws -> String {
         let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
         let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/window"
                        : spaAPIv2 + "vehicles/\(vehicle.regId)/control/window"
         let act = open ? "open" : "close"
         let body: [String: Any] = ccs2 ? ["command": act] : ["action": act]
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
             body: body, requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
+        return try Self.acceptedIdentifier(resp, status: http.statusCode)
     }
 
     /// 解锁后备箱
-    public func trunkUnlock(vehicle: Vehicle, authToken: AuthToken) async throws {
+    @discardableResult
+    public func trunkUnlock(vehicle: Vehicle, authToken: AuthToken) async throws -> String {
         let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
         let url = spaAPIv2 + "vehicles/\(vehicle.regId)/control/trunk"
         let body: [String: Any] = ["action": "unlock"]
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
             body: body, requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
+        return try Self.acceptedIdentifier(resp, status: http.statusCode)
     }
 
     /// 双闪 开/关（含官方没有的"关"）
-    public func hazard(on: Bool, vehicle: Vehicle, authToken: AuthToken) async throws {
+    @discardableResult
+    public func hazard(on: Bool, vehicle: Vehicle, authToken: AuthToken) async throws -> String {
         let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
         let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/lamp"
                        : spaAPIv2 + "vehicles/\(vehicle.regId)/control/lamp"
@@ -636,7 +767,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         let (_, resp, _) = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
             body: body, requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
+        return Self.commandID(resp)
     }
     /// 尾灯 开/关
     public func tailLamp(on: Bool, vehicle: Vehicle, authToken: AuthToken) async throws {
@@ -644,54 +775,40 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/lamp"
                        : spaAPIv2 + "vehicles/\(vehicle.regId)/control/lamp"
         let body: [String: Any] = ccs2 ? ["command": on ? "on" : "off"] : ["tailLamp": on ? 1 : 0]
-        let (_, resp, _) = try await performJSONRequest(
+        _ = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(authToken, ccs2),
             body: body, requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
     }
     /// 宠物模式（官方 UI 无入口，独有能力）
     public func petCare(on: Bool, hvacTemp: String = "", tempUnit: String = "C", vehicle: Vehicle, authToken: AuthToken) async throws {
         let url = spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/petcare"
         let body: [String: Any] = ["hvacTemp": hvacTemp, "tempUnit": tempUnit]
-        let (_, resp, _) = try await performJSONRequest(
+        _ = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(authToken, true),
             body: body, requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
-    }
-    /// 充电电流设置（CCS2）
-    public func setChargingCurrent(_ current: Int, vehicle: Vehicle, authToken: AuthToken) async throws {
-        let url = spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/charge/chargingcurrent"
-        let (_, resp, _) = try await performJSONRequest(
-            url: url, method: .POST, headers: try await controlHeaders(authToken, true),
-            body: ["chargingCurrent": current], requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
-    }
-    /// 目标电量设置：levels = [(plugType, targetSOClevel)]（plugType 0=AC/1=DC）
-    public func setTargetSOC(levels: [(plugType: Int, targetSOClevel: Int)], vehicle: Vehicle, authToken: AuthToken) async throws {
-        let url = spaAPIv2 + "vehicles/\(vehicle.regId)/charge/target"
-        let list = levels.map { ["plugType": $0.plugType, "targetSOClevel": $0.targetSOClevel] as [String: Any] }
-        let (_, resp, _) = try await performJSONRequest(
-            url: url, method: .POST, headers: try await controlHeaders(authToken, true),
-            body: ["targetSOClist": list], requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
     }
     /// 代客模式
     public func valetMode(_ action: String, vehicle: Vehicle, authToken: AuthToken) async throws {
-        let (_, resp, _) = try await performJSONRequest(
+        _ = try await performJSONRequest(
             url: spaAPIv2 + "vehicles/\(vehicle.regId)/control/valet", method: .POST,
             headers: try await controlHeaders(authToken, vehicle.marketOptions?.ccs2Supported ?? false),
             body: ["action": action], requestType: .sendCommand, vin: vehicle.id)
-        try Self.checkMsg(resp)
     }
 
     // MARK: - 数据类暗桩（官方藏得深的数据页）
     /// 车辆档案（VIN 等）
-    public func fetchVehicleProfile(vehicle: Vehicle, authToken: AuthToken) async throws -> [String: Any] {
+    public func fetchVehicleProfile(vehicle: Vehicle, authToken: AuthToken) async throws -> VehicleProfile {
         let (_, resp, _) = try await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/profile",
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             requestType: .fetchVehicles, vin: vehicle.id)
-        return resp
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("k5-status-evidence") {
+            let data = try? JSONSerialization.data(withJSONObject: Self.handoffEvidence(resp), options: [.prettyPrinted, .sortedKeys])
+            try? data?.write(to: URL.documentsDirectory.appendingPathComponent("k5-profile-sanitized.json"), options: .atomic)
+        }
+        #endif
+        return try VehicleProfile(response: resp)
     }
     /// 驾驶汇总
     public func fetchTripSummary(vehicle: Vehicle, from: String, to: String, authToken: AuthToken) async throws -> [String: Any] {
@@ -701,13 +818,46 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
             body: ["startDate": from, "endDate": to], requestType: .fetchEVTripSummary, vin: vehicle.id)
         return resp
     }
-    /// 驾驶明细
-    public func fetchTripDetail(vehicle: Vehicle, date: String, authToken: AuthToken) async throws -> [String: Any] {
+    /// 驾驶明细（POST /api/v1/spa/vehicles/{id}/tripinfo/detail，四字段必填且非空）
+    public func fetchTripDetail(
+        vehicle: Vehicle,
+        date: String,
+        serviceTID: String = "1",
+        startTime: String = "000000",
+        endTime: String = "235959",
+        authToken: AuthToken
+    ) async throws -> [String: Any] {
+        let request = ChinaTripDetailRequest(
+            setTripDay: date,
+            setServiceTID: serviceTID,
+            tripStartTime: startTime,
+            tripEndTime: endTime
+        )
         let (_, resp, _) = try await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/tripinfo/detail", method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
-            body: ["date": date], requestType: .fetchEVTripInfo, vin: vehicle.id)
+            body: request.jsonDictionary, requestType: .fetchEVTripInfo, vin: vehicle.vin)
         return resp
+    }
+
+    /// 逐日行程明细（强类型）：无数据（200 但无 resMsg）时返回空数组
+    public func fetchChinaTripDetail(
+        for vehicle: Vehicle,
+        authToken: AuthToken,
+        day: String,
+        serviceTID: String = "1",
+        startTime: String = "000000",
+        endTime: String = "235959"
+    ) async throws -> [ChinaTripDetail] {
+        let resp = try await fetchTripDetail(
+            vehicle: vehicle,
+            date: day,
+            serviceTID: serviceTID,
+            startTime: startTime,
+            endTime: endTime,
+            authToken: authToken
+        )
+        return ChinaTripDetail.parseList(from: resp)
     }
     /// 违章查询
     public func fetchTrafficViolation(vin: String, authToken: AuthToken) async throws -> [String: Any] {
@@ -746,26 +896,23 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
 
     /// 月度驾驶报告（安全驾驶分数来源）
     public func fetchMonthlyReport(for vehicle: Vehicle, authToken: AuthToken, month: String) async -> [String: Any]? {
-        guard let (_, resp, _) = try? await performJSONRequest(
+        guard let (_, resp, http) = try? await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/monthlyreport/v2", method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             body: ["setRptMonth": month], requestType: .fetchEVTripSummary, vin: vehicle.vin)
         else { return nil }
-        guard let resMsg = resp["resMsg"] as? [String: Any] else { return nil }
+        guard let resMsg = try? KiaServiceQuery.payload(resp, status: http.statusCode) else { return nil }
         return (resMsg["monthlyReport"] as? [String: Any]) ?? resMsg
     }
 
     /// 行程汇总 POST /api/v1/spa/vehicles/{uuid}/tripinfo
-    /// periodType: 0=按月(month=yyyyMM), 1=按日(day=yyyyMMdd)
+    /// periodType: 0=按月(setTripMonth=yyyyMM), 1=按日(setTripDay=yyyyMMdd)
+    /// 只传 tripPeriodType + 对应的单个日期字段即可（不传 latest）
     public func fetchChinaTripsRaw(for vehicle: Vehicle, authToken: AuthToken,
-                                   periodType: Int, month: String, day: String,
-                                   latest: Int = 10) async throws -> [String: Any] {
-        let body: [String: Any] = [
-            "tripPeriodType": periodType,
-            "setTripMonth": periodType == 0 ? month : "",
-            "setTripDay": periodType == 1 ? day : "",
-            "setTripLatest": latest,
-        ]
+                                   periodType: Int, month: String, day: String) async throws -> [String: Any] {
+        let body: [String: Any] = periodType == 0
+            ? ["tripPeriodType": 0, "setTripMonth": month]
+            : ["tripPeriodType": 1, "setTripDay": day]
         let (_, resp, _) = try await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/tripinfo", method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
@@ -773,23 +920,41 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         return (resp["resMsg"] as? [String: Any]) ?? resp
     }
 
+    /// 行程汇总（强类型）：月模式（periodType=0）或日模式（periodType=1），无 resMsg 时返回 nil
+    public func fetchChinaTripSummary(
+        for vehicle: Vehicle,
+        authToken: AuthToken,
+        periodType: Int,
+        month: String = "",
+        day: String = ""
+    ) async throws -> ChinaTripSummary? {
+        let resp = try await fetchChinaTripsRaw(
+            for: vehicle,
+            authToken: authToken,
+            periodType: periodType,
+            month: month,
+            day: day
+        )
+        return ChinaTripSummary.parse(from: resp)
+    }
+
     /// 读取推送/提醒设置 GET /api/v1/spa/devices/{deviceId}/setting/noti
     public func fetchPushNotificationSettings(authToken: AuthToken) async throws -> [String: Any] {
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: spaAPI + "devices/\(currentDeviceId)/setting/noti",
-            headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
+            headers: chinaUserHeaders(authToken),
             requestType: .fetchVehicleStatus)
-        return (resp["resMsg"] as? [String: Any]) ?? resp
+        return try KiaServiceQuery.payload(resp, status: http.statusCode)
     }
 
     /// 保存推送/提醒设置 POST /api/v1/spa/devices/{deviceId}/setting/noti
     public func savePushNotificationSettings(_ settings: [String: Any], authToken: AuthToken) async throws {
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: spaAPI + "devices/\(currentDeviceId)/setting/noti", method: .POST,
-            headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
+            headers: chinaUserHeaders(authToken),
             body: settings, requestType: .sendCommand)
-        if (resp["retCode"] as? String) == "F" {
-            throw APIError(message: "保存提醒设置失败: \(resp)")
+        guard http.statusCode == 200, resp["retCode"] as? String == "S", resp["resCode"] as? String == "0000" else {
+            throw APIError(message: "未确认提醒设置保存成功")
         }
     }
 
@@ -800,66 +965,135 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
     }
 
     /// 读取预约启动 GET /api/v1/spa/vehicles/{uuid}/reservation/engine
-    public func fetchEngineReservation(for vehicle: Vehicle, authToken: AuthToken) async throws -> [String: Any]? {
-        let (_, resp, _) = try await performJSONRequest(
+    public func fetchEngineReservation(for vehicle: Vehicle, authToken: AuthToken) async throws -> KiaEngineReservation? {
+        let (_, response, http) = try await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/reservation/engine",
-            headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
+            headers: chinaUserHeaders(authToken),
             requestType: .fetchVehicleStatus, vin: vehicle.vin)
-        guard let resMsg = resp["resMsg"] as? [String: Any] else { return nil }
-        if (resMsg["retCode"] as? String) == "00" { return nil }   // No Data Found
-        return resMsg
+        try Self.checkReservationResponse(response, status: http.statusCode)
+        guard let payload = response["resMsg"] as? [String: Any], payload["retCode"] as? String == "00" else {
+            throw APIError(message: "无法读取预约状态")
+        }
+        if payload["prctIgniTime"] == nil, payload["retMsg"] as? String == "No Data Found" { return nil }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return try JSONDecoder().decode(KiaEngineReservation.self, from: data)
+        } catch {
+            throw APIError(message: "服务端返回的预约格式有误")
+        }
     }
 
-    /// 设置预约启动 POST /api/v1/spa/vehicles/{uuid}/reservation/engine
+    /// 设置预约启动，回读并确认服务端保存了本次提交的设置。
     public func setEngineReservation(
-        for vehicle: Vehicle, authToken: AuthToken,
-        date: Date, temperatureCelsius: Double, durationMinutes: Int, defrost: Bool
-    ) async throws {
-        let df = DateFormatter(); df.dateFormat = "yyyyMMdd"; df.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        let tf = DateFormatter(); tf.dateFormat = "HHmm"; tf.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        let body: [String: Any] = [
-            "airCtrl": 1,
-            "airPurifierControl": 0,
-            "airTemp": ["value": Self.encodeAirTemp(temperatureCelsius), "unit": 0, "hvacTempType": 0],
-            "defrost": defrost ? "1" : "0",
-            "heating1": 0,
-            "igniOnDuration": max(1, durationMinutes / 10),
-            "ims": 0,
-            "prctIgniTime": ["reserveTime": tf.string(from: date), "startDate": df.string(from: date)],
-            "seatHeaterVentInfo": ["drvSeatHeatState": 0, "astSeatHeatState": 0, "rlSeatHeatState": 0, "rrSeatHeatState": 0],
-            "sideRearMirrorHeating": 0,
-            "strgWhlHeating": 0,
-        ]
-        let (_, resp, _) = try await performJSONRequest(
+        for vehicle: Vehicle, authToken: AuthToken, draft: KiaEngineReservation.Draft, profile: VehicleProfile?,
+        onSubmission: (String?) -> Void = { _ in }
+    ) async throws -> KiaEngineReservation {
+        let body = try draft.requestBody(profile: profile)
+        let (_, response, http) = try await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/reservation/engine", method: .POST,
-            // 实测：/reservation/engine 是 v1 接口，必须用 accessToken；
-            // 传 controlToken 会被网关拒绝（403 key not authorized: no matching policy）
-            headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
-            body: body, requestType: .sendCommand, vin: vehicle.vin)
-        if (resp["retCode"] as? String) == "F" {
-            throw APIError(message: "预约启动失败: \(resp)")
+            headers: chinaUserHeaders(authToken), body: body, requestType: .sendCommand, vin: vehicle.vin)
+        try Self.checkReservationResponse(response, status: http.statusCode)
+        guard let saved = try await fetchEngineReservation(for: vehicle, authToken: authToken) else {
+            throw APIError(message: "服务端未保存预约")
         }
+        guard draft.matches(saved, body: body) else {
+            throw APIError(message: "服务端回读的预约与本次提交不一致")
+        }
+        onSubmission(Self.recordID(response["msgId"]))
+        return saved
     }
 
     /// 取消预约 DELETE /api/v1/spa/vehicles/{uuid}/reservation/engine
     public func cancelEngineReservation(for vehicle: Vehicle, authToken: AuthToken) async throws {
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, response, http) = try await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/reservation/engine", method: .DELETE,
-            // 同上：v1 预约接口用 accessToken
-            headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
-            requestType: .sendCommand, vin: vehicle.vin)
-        if (resp["retCode"] as? String) == "F" {
-            throw APIError(message: "取消预约失败: \(resp)")
+            headers: chinaUserHeaders(authToken), requestType: .sendCommand, vin: vehicle.vin)
+        try Self.checkReservationResponse(response, status: http.statusCode)
+        guard try await fetchEngineReservation(for: vehicle, authToken: authToken) == nil else {
+            throw APIError(message: "服务端仍有预约")
         }
+    }
+
+    private static func checkReservationResponse(_ response: [String: Any], status: Int) throws {
+        guard status == 200, response["retCode"] as? String == "S", response["resCode"] as? String == "0000" else {
+            throw APIError(message: "预约请求失败（\(response["resCode"] as? String ?? "未知响应")）")
+        }
+    }
+
+    func chinaUserHeaders(_ authToken: AuthToken) -> [String: String] {
+        let token = authToken.accessToken
+        var headers = ccspUserHeaders(token.lowercased().hasPrefix("bearer ") ? token : "Bearer " + token)
+        headers["offset"] = "8"
+        return headers
+    }
+
+    private static func bindingDeviceUUID() -> UUID? {
+        let raw = stableDeviceUUID.replacingOccurrences(of: "-", with: "")
+        guard raw.count == 32 else { return nil }
+        var formatted = ""
+        for (offset, character) in raw.enumerated() {
+            if [8, 12, 16, 20].contains(offset) { formatted.append("-") }
+            formatted.append(character)
+        }
+        return UUID(uuidString: formatted)
+    }
+
+    public static func vehicleBindingURL(accessToken: String) -> URL? {
+        // UARS storage is shared. Only offer the session matching this account.
+        guard let token = ChinaCredentialStore.shared.string(for: .uarsToken),
+              let uid = jwtClaims(accessToken)["uid"] as? String, !uid.isEmpty else { return nil }
+        let claims = jwtClaims(token)
+        guard claims["COCD"] as? String == "K",
+              claims["MASTER_ID"] as? String == uid,
+              let expiry = claims["exp"] as? Double, expiry > Date().timeIntervalSince1970,
+              let uuid = bindingDeviceUUID(),
+              var url = URLComponents(string: "https://oaas-k.hmgmobility.com.cn/open/one.do")
+        else { return nil }
+        url.queryItems = [
+            URLQueryItem(name: "cocd", value: "K"),
+            URLQueryItem(name: "deviceUuid", value: uuid.uuidString.lowercased()),
+            URLQueryItem(name: "uarsToken", value: token),
+        ]
+        return url.url
+    }
+
+    private static func jwtClaims(_ authorization: String) -> [String: Any] {
+        let jwt = authorization.split(separator: " ").last ?? ""
+        let fields = jwt.split(separator: ".", omittingEmptySubsequences: false)
+        guard fields.count == 3 else { return [:] }
+        var payload = fields[1].replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        payload += String(repeating: "=", count: (4 - payload.count % 4) % 4)
+        guard let data = Data(base64Encoded: payload),
+              let claims = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [:] }
+        return claims
+    }
+
+    public func bleKeys(for vehicle: Vehicle, authToken: AuthToken) throws -> KiaBLEKeys {
+        let token = authToken.accessToken.split(separator: " ").last.map(String.init) ?? ""
+        let uid = Self.jwtClaims(token)["uid"] as? String ?? ""
+        return try KiaBLEKeys(accountId: accountId, headers: ccspUserHeaders("Bearer " + token), uid: uid,
+                              car: vehicle.regId, vin: vehicle.vin)
+    }
+
+    private func ccspUserHeaders(_ authorization: String) -> [String: String] {
+        var headers = businessHeaders(deviceId: currentDeviceId, token: authorization)
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.timeZone = TimeZone(secondsFromGMT: 0)
+        date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        headers["Date"] = date.string(from: Date())
+        if let sid = Self.jwtClaims(authorization)["sid"] as? String,
+           !sid.isEmpty, sid.rangeOfCharacter(from: .controlCharacters) == nil {
+            headers["SID"] = sid
+        }
+        return headers
     }
 
     /// 原始状态（供 Auto Care 等读取 DTC 等未建模字段）
     public func fetchRawVehicleStatus(for vehicle: Vehicle, authToken: AuthToken) async throws -> [String: Any] {
-        // v2 优先：只有 v2 才返回 dtcAutocare / windowOpen 等字段
-        // v2 优先：只有 v2 才返回 dtcAutocare / windowOpen 等字段。
-        // controlToken 冷启动可能瞬时失败（PIN 换 token 的瞬时 5xx），失败后清缓存重试一次，
-        // 避免诊断页因一次性失败而降级到 v1（v1 无 DTC → 页面显示"暂无诊断"）。
-        if !configuration.pin.isEmpty {
+        // Only CCS2 diagnostics use the extended DTC payload. CCS1 reads a single snapshot.
+        if vehicle.marketOptions?.ccs2Supported == true, !configuration.pin.isEmpty {
             for attempt in 0..<2 {
                 if attempt == 1 { cachedControlToken = nil }   // 强制重新换 controlToken
                 guard let h = try? await v2ControlHeaders(authToken),
@@ -872,11 +1106,11 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                 if payload["dtcAutocare"] != nil { return payload }
             }
         }
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: spaAPI + "vehicles/\(vehicle.regId)/status/latest",
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             requestType: .fetchVehicleStatus, vin: vehicle.vin)
-        let resMsg = (resp["resMsg"] as? [String: Any]) ?? resp
+        let resMsg = try KiaServiceQuery.payload(resp, status: http.statusCode)
         return (resMsg["status"] as? [String: Any]) ?? resMsg
     }
 
@@ -886,16 +1120,24 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
             url: spaAPI + "vehicles/\(vehicle.regId)/location",
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
             requestType: .fetchVehicleStatus, vin: vehicle.vin)
-        guard let resMsg = resp["resMsg"] as? [String: Any] else {
-            throw APIError(message: "location 响应无 resMsg")
+        try Self.checkMsg(resp)
+        guard let point = Self.locationPoint(resp["resMsg"] as? [String: Any]) else {
+            throw APIError(message: "未取得有效车辆位置")
         }
-        let locData = (resMsg["gpsDetail"] as? [String: Any]) ?? resMsg
-        guard let coord = locData["coord"] as? [String: Any] else {
-            throw APIError(message: "location 响应无 coord: \(resp)")
+        return point
+    }
+
+    static func locationPoint(_ data: [String: Any]?) -> VehicleStatus.Location? {
+        guard let data else { return nil }
+        let gps = data["gpsDetail"] as? [String: Any] ?? data["gps"] as? [String: Any] ?? data
+        func number(_ value: Any?) -> Double? {
+            guard let value, !(value is Bool) else { return nil }
+            return Double(String(describing: value))
         }
-        let lat = (coord["lat"] as? Double) ?? (coord["lat"] as? NSNumber)?.doubleValue ?? 0
-        let lon = (coord["lon"] as? Double) ?? (coord["lon"] as? NSNumber)?.doubleValue ?? 0
-        return VehicleStatus.Location(latitude: lat, longitude: lon)
+        guard let coord = gps["coord"] as? [String: Any],
+              let lat = number(coord["lat"]), let lon = number(coord["lon"]),
+              (-90...90).contains(lat), (-180...180).contains(lon), lat != 0, lon != 0 else { return nil }
+        return .init(latitude: lat, longitude: lon)
     }
 
     // MARK: - 其余数据接口（公告/天气/服务授权/分享/驾驶历史）
@@ -917,21 +1159,60 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         return resp
     }
     /// 天气 POST /api/v1/ispa/app/weather  body{callType,cityId,lat,lon}
-    public func fetchWeather(callType: String = "", cityId: Int = 0, lat: Double = 0, lon: Double = 0,
+    public func fetchWeather(callType: String = "1", cityId: Int = 2, lat: Double = 0, lon: Double = 0,
                              ccs2: Bool = false, authToken: AuthToken) async throws -> [String: Any] {
+        let callTypeValue: Any = ccs2 ? (Int(callType) ?? 1) : callType
         let (_, resp, _) = try await performJSONRequest(
             url: baseURL + (ccs2 ? "/api/v1/ispa2/app/weather" : "/api/v1/ispa/app/weather"), method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
-            body: ["callType": callType, "cityId": cityId, "lat": lat, "lon": lon], requestType: .fetchVehicles)
+            body: ["callType": callTypeValue, "cityId": cityId, "lat": lat, "lon": lon], requestType: .fetchVehicles)
         return resp
     }
-    /// 服务授权 POST /api/v1/ispa/app/getSvcAuthInfo
-    public func fetchSvcAuthInfo(ccs2: Bool = false, authToken: AuthToken) async throws -> [String: Any] {
-        let (_, resp, _) = try await performJSONRequest(
-            url: baseURL + (ccs2 ? "/api/v1/ispa2/app/getSvcAuthInfo" : "/api/v1/ispa/app/getSvcAuthInfo"), method: .POST,
+
+    /// 结构化天气查询 POST /api/v1/ispa/app/weather
+    public func fetchWeatherSnapshot(lat: Double, lon: Double, cityId: Int = 2,
+                                     ccs2: Bool = false, authToken: AuthToken) async throws -> KiaWeatherSnapshot? {
+        let callTypeValue: Any = ccs2 ? 1 : "1"
+        let (data, _, _) = try await performJSONRequest(
+            url: baseURL + (ccs2 ? "/api/v1/ispa2/app/weather" : "/api/v1/ispa/app/weather"), method: .POST,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
-            body: [:], requestType: .fetchVehicles)
+            body: ["callType": callTypeValue, "cityId": cityId, "lat": lat, "lon": lon], requestType: .fetchVehicles)
+        let decoded = try JSONDecoder().decode(KiaWeatherResponse.self, from: data)
+        return KiaWeatherSnapshot(response: decoded)
+    }
+    /// 服务授权 POST /api/v1/ispa/app/getSvcAuthInfo
+    public func fetchSvcAuthInfo(vin: String, ccs2: Bool = false) async throws -> [String: Any] {
+        let appToken = try await fetchApplicationToken()
+        var headers = businessHeaders(deviceId: currentDeviceId, token: appToken.accessToken)
+        headers["VIN"] = vin
+        let (data, resp, _) = try await performJSONRequest(
+            url: baseURL + (ccs2 ? "/api/v1/ispa2/app/getSvcAuthInfo" : "/api/v1/ispa/app/getSvcAuthInfo"), method: .POST,
+            headers: headers,
+            body: [:], requestType: .fetchVehicles, vin: vin)
+        _ = try JSONDecoder().decode(ServiceAuthorization.self, from: data)
         return resp
+    }
+
+    /// OAuth client_credentials token for app-scoped read endpoints such as ispa.
+    /// Kept in memory only; user-domain endpoints continue to use the logged-in user token.
+    private func fetchApplicationToken() async throws -> AuthToken {
+        if let cachedApplicationToken, cachedApplicationToken.isValid { return cachedApplicationToken }
+        let basic = Self.base64("\(Self.serviceId):\(Self.secretID)")
+        let (data, response) = try await performRequest(
+            url: baseURL + "/api/v1/user/oauth2/token", method: .POST,
+            headers: ["Authorization": "Basic \(basic)",
+                      "Content-Type": "application/x-www-form-urlencoded"],
+            body: Data("grant_type=client_credentials".utf8), requestType: .login)
+        let payload = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        guard response.statusCode == 200, let accessToken = payload["access_token"] as? String else {
+            throw APIError(message: "Kia application token request failed (HTTP \(response.statusCode))")
+        }
+        let tokenType = payload["token_type"] as? String ?? "Bearer"
+        let expiresIn = (payload["expires_in"] as? Int) ?? 3600
+        let token = AuthToken(accessToken: "\(tokenType) \(accessToken)", refreshToken: "",
+                              expiresAt: Date().addingTimeInterval(TimeInterval(expiresIn)))
+        cachedApplicationToken = token
+        return token
     }
     /// Gen2 能力开关 GET /g2/tmu/feature（只读；TmuInfoG2 20 字段含 remoteServiceOption 等）
     public func fetchTmuFeature(authToken: AuthToken) async throws -> [String: Any] {
@@ -961,116 +1242,172 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
 
     // MARK: - 状态查询（GET /api/v1/spa/vehicles/{id}/status/latest）
     public func fetchVehicleStatus(for vehicle: Vehicle, authToken: AuthToken, cached: Bool) async throws -> VehicleStatus {
+        try await fetchVehicleStatus(for: vehicle, authToken: authToken, cached: cached, allowDeviceRetry: true)
+    }
+
+    public func fetchVehicleStatus(for vehicle: Vehicle, authToken: AuthToken, cached: Bool,
+                                   allowDeviceRetry: Bool) async throws -> VehicleStatus {
         // 若尚未注册设备（重启后 deviceId 可能为空），先注册，否则服务端返回 4002
         if currentDeviceId.isEmpty {
             currentDeviceId = try await registerDeviceWith(token: authToken.accessToken)
         }
-        // 优先 v2 实时状态（doorLock/空调/续航为车辆当前值，不是缓存）
-        if let v2 = await fetchStatusV2(vehicle, authToken) { return v2 }
+        // Passive reads use the cloud snapshot and never exchange a PIN or call v2.
+        let extended = !cached && vehicle.marketOptions?.ccs2Supported == true
+        if extended { return try await refreshChinaVehicle(vehicle, authToken: authToken) }
+        try Task.checkCancellation()
         let path = "vehicles/\(vehicle.regId)/status/latest"
-        var resp: [String: Any]
-        do {
-            (_, resp, _) = try await performJSONRequest(
+        func latestStatus() async throws -> [String: Any] {
+            let (_, response, http) = try await performJSONRequest(
                 url: spaAPI + path,
                 headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
                 requestType: .fetchVehicleStatus, vin: vehicle.vin)
-        } catch let e as APIError where e.errorType == .invalidCredentials {
-            // 4010：token 失效 → refresh 后重试一次
-            let fresh = try await refresh(authToken: authToken)
-            (_, resp, _) = try await performJSONRequest(
-                url: spaAPI + path,
-                headers: businessHeaders(deviceId: currentDeviceId, token: fresh.accessToken),
-                requestType: .fetchVehicleStatus, vin: vehicle.vin)
+            try Self.checkMsg(response)
+            _ = try KiaServiceQuery.payload(response, status: http.statusCode)
+            return response
+        }
+        let resp: [String: Any]
+        do {
+            resp = try await latestStatus()
+        } catch let error as APIError where allowDeviceRetry && [.kiaInvalidRequest, .invalidVehicleSession].contains(error.errorType) {
+            try Task.checkCancellation()
+            currentDeviceId = try await registerDeviceWith(token: authToken.accessToken)
+            resp = try await latestStatus()
         }
         guard let resMsg = resp["resMsg"] as? [String: Any] else {
             throw APIError(message: "status 响应无 resMsg: \(resp)")
         }
         // 中国区响应形如 resMsg{ result:1, status:{...} }，需解包 status
-        let payload = (resMsg["status"] as? [String: Any]) ?? resMsg
-        var status = try Self.parseVehicleStatus(payload, vin: vehicle.vin)
-        // 位置不在 status 里：优先 v2 实时位置，回退 v1
-        if let loc = await fetchLocationV2(vehicle, authToken) {
-            status.location = loc
-        } else if let loc = try? await fetchLocation(for: vehicle, authToken: authToken) {
-            status.location = loc
+        let status = try Self.parseVehicleStatus(resMsg, vin: vehicle.vin)
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("k5-status-evidence"),
+           let fields = resMsg["status"] as? [String: Any] {
+            let allowed = ["breakOilStatus", "engineOilStatus", "washerFluidStatus", "systemCutOffAlert"]
+            var evidence: [String: Any] = [
+                "capturedAt": ISO8601DateFormatter().string(from: Date()),
+                "keys": fields.keys.sorted(),
+                "flags": fields.filter { allowed.contains($0.key) && $0.value is NSNumber },
+                "hasTirePressureValue": fields["tirePressureValue"] != nil
+            ]
+            if let raw = resMsg["latestUpdateTime"], String(describing: raw).count == 14,
+               String(describing: raw).allSatisfy({ $0.isNumber }) { evidence["latestUpdateTime"] = raw }
+            if let date = status.syncDate { evidence["parsedUTC"] = ISO8601DateFormatter().string(from: date) }
+            if let battery = status.cabinStatus?.kiaBattery, let bytes = try? JSONEncoder().encode(battery) {
+                evidence["battery"] = try? JSONSerialization.jsonObject(with: bytes)
+            }
+            let data = try? JSONSerialization.data(withJSONObject: evidence, options: [.prettyPrinted, .sortedKeys])
+            try? data?.write(to: URL.documentsDirectory.appendingPathComponent("k5-status-evidence.json"), options: .atomic)
         }
+        #endif
         return status
     }
 
     // MARK: - 远程命令
     public func sendCommand(for vehicle: Vehicle, command: VehicleCommand, authToken: AuthToken) async throws {
-        let msgId: String
+        _ = try await sendCommandWithOutcome(for: vehicle, command: command, authToken: authToken)
+    }
+
+    /// Scoped to one user action. Concurrent commands never share an identifier.
+    @MainActor public final class Submission {
+        public private(set) var id = ""
+        public init() {}
+        fileprivate func receive(_ value: String) { id = value }
+    }
+    @TaskLocal public static var submission: Submission?
+
+    public func sendCommandWithOutcome(for vehicle: Vehicle, command: VehicleCommand, authToken: AuthToken) async throws -> VehicleCommandOutcome {
         switch command {
-        case .lock:      msgId = try await doorCommand("close", vehicle: vehicle, token: authToken)
-        case .unlock:    msgId = try await doorCommand("open",  vehicle: vehicle, token: authToken)
-        case .startClimate(let opts): msgId = try await engineCommand(start: true, opts: opts, vehicle: vehicle, token: authToken)
-        case .stopClimate:            msgId = try await engineCommand(start: false, opts: nil, vehicle: vehicle, token: authToken)
-        case .startCharge: msgId = try await chargeCommand(start: true, vehicle: vehicle, token: authToken)
-        case .stopCharge:  msgId = try await chargeCommand(start: false, vehicle: vehicle, token: authToken)
-        case .hornAndLights:
-            try await hornAndLight(vehicle: vehicle, authToken: authToken)
-            msgId = "horn"
-        case .flashLights:
-            // 闪灯 = 双闪（hazard）短暂开启；官方没有独立"闪灯"命令，
-            // 这里用 lamp 的 hazard 通道，与 APK 的 lamp 端点一致。
-            try await hazard(on: true, vehicle: vehicle, authToken: authToken)
-            msgId = "lamp"
-        case .openWindows:
-            try await windowControl(open: true, vehicle: vehicle, authToken: authToken)
-            msgId = "window-open"
-        case .closeWindows:
-            try await windowControl(open: false, vehicle: vehicle, authToken: authToken)
-            msgId = "window-close"
-        case .unlockTrunk:
-            try await trunkUnlock(vehicle: vehicle, authToken: authToken)
-            msgId = "trunk"
+        case .lock:      _ = try await doorCommand("close", vehicle: vehicle, token: authToken)
+        case .unlock:    _ = try await doorCommand("open",  vehicle: vehicle, token: authToken)
+        case .startClimate(let opts): _ = try await engineCommand(start: true, opts: opts, vehicle: vehicle, token: authToken)
+        case .stopClimate:            _ = try await engineCommand(start: false, opts: nil, vehicle: vehicle, token: authToken)
+        case .hornAndLights: _ = try await hornAndLight(vehicle: vehicle, authToken: authToken)
+        case .flashLights:   try await light(on: true, vehicle: vehicle, authToken: authToken)
+        case .openWindows:   _ = try await windowControl(open: true, vehicle: vehicle, authToken: authToken)
+        case .closeWindows:  _ = try await windowControl(open: false, vehicle: vehicle, authToken: authToken)
+        case .unlockTrunk:   _ = try await trunkUnlock(vehicle: vehicle, authToken: authToken)
         default:
             throw APIError(message: "中国区暂未实现该命令: \(command)")
         }
-        // 异步确认执行结果（不阻塞 UI）；调用方也可自行 pollActionStatus。
-        // 结果必须落日志，避免"命令发出去了但没人知道结局"。
-        Task {
-            do {
-                let st = try await waitForCommand(msgId: msgId, vehicle: vehicle, authToken: authToken)
-                NSLog("%@", "[KiaChina] command \(command) msgId=\(msgId) result=\(st.rawValue)")
-            } catch {
-                NSLog("%@", "[KiaChina] command \(command) msgId=\(msgId) poll failed: \(error.localizedDescription)")
-            }
-        }
+        return .accepted
     }
 
     public enum ActionStatus: String, Sendable { case pending = "PENDING", success = "SUCCESS", fail = "FAIL", timeout = "TIMEOUT" }
 
-    /// 轮询 /notifications/{id}/records 直到命令有终态或超时
     public func waitForCommand(msgId: String, vehicle: Vehicle, authToken: AuthToken,
-                               timeoutSeconds: Int = 120) async throws -> ActionStatus {
-        let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
-        while Date() < deadline {
-            let st = try await pollActionStatus(msgId: msgId, vehicle: vehicle, authToken: authToken)
-            if st != .pending { return st }
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+                               timeoutSeconds: Int = 45, stillValid: @MainActor () -> Bool = { true }) async throws -> ActionStatus {
+        guard !msgId.isEmpty, timeoutSeconds > 0 else { return .timeout }
+        let deadline = ContinuousClock.now + .seconds(min(timeoutSeconds, 45))
+        while ContinuousClock.now + .seconds(5) <= deadline {
+            try await Task.sleep(for: .seconds(5))
+            try Task.checkCancellation()
+            guard stillValid() else { throw CancellationError() }
+            guard ContinuousClock.now < deadline else { break }
+            let result = try await pollActionStatus(msgId: msgId, vehicle: vehicle, authToken: authToken)
+            if result != .pending { return result }
         }
         return .timeout
     }
 
+    @discardableResult
+    static func acceptedIdentifier(_ json: [String: Any], status: Int) throws -> String {
+        try requireCommandSuccess(json, status: status)
+        let id = recordID(json["msgId"] ?? (json["resMsg"] as? [String: Any])?["msgId"]) ?? ""
+        submission?.receive(id)
+        return id
+    }
+
+    static func requireCommandSuccess(_ json: [String: Any], status: Int) throws {
+        guard status == 200, json["retCode"] as? String == "S", json["resCode"] as? String == "0000" else {
+            throw APIError(message: "服务端未确认成功")
+        }
+    }
+
+    public func checkReservationReceipt(_ receipt: KiaReservationReceipt?, vehicle: Vehicle,
+                                        authToken: AuthToken) async throws -> KiaReservationReceipt.Evidence {
+        let rows = try await notificationRecords(vehicle: vehicle, authToken: authToken)
+        return KiaReservationReceipt.assess(rows, vehicle: vehicle.regId, receipt: receipt, now: .now)
+    }
+
+    private func notificationRecords(vehicle: Vehicle, authToken: AuthToken) async throws -> [[String: Any]] {
+        let id = vehicle.regId
+        guard !id.isEmpty, id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else {
+            throw APIError(message: "缺少有效的车辆或指令编号")
+        }
+        let (_, resp, http) = try await performJSONRequest(
+            url: spaAPI + "notifications/\(id)/records",
+            headers: chinaUserHeaders(authToken),
+            requestType: .fetchVehicleStatus, vin: vehicle.vin)
+        try Self.requireCommandSuccess(resp, status: http.statusCode)
+        guard let list = resp["resMsg"] as? [[String: Any]] else {
+            throw APIError(message: "未能解析指令记录")
+        }
+        return list
+    }
+
     public func pollActionStatus(msgId: String, vehicle: Vehicle, authToken: AuthToken) async throws -> ActionStatus {
-        let (_, resp, _) = try await performJSONRequest(
-            url: spaAPI + "notifications/\(vehicle.id)/records",
-            headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
-            requestType: .sendCommand, vin: vehicle.id)
-        guard let list = resp["resMsg"] as? [[String: Any]] else { return .pending }
-        for rec in list where (rec["recordId"] as? String) == msgId {
+        guard !msgId.isEmpty else { throw APIError(message: "缺少指令编号") }
+        let list = try await notificationRecords(vehicle: vehicle, authToken: authToken)
+        for rec in list where Self.recordID(rec["recordId"]) == msgId {
+            if let other = rec["vehicleId"] as? String, other != vehicle.regId { continue }
             switch (rec["result"] as? String)?.lowercased() {
             case "success": return .success
             case "fail", "failure", "error": return .fail
+            case "non-response": return .timeout
             default: return .pending
             }
         }
         return .pending
     }
 
+    private static func recordID(_ value: Any?) -> String? {
+        if let text = value as? String { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number.stringValue
+    }
+
     // PIN -> controlToken（PUT /api/v1/user/pin {deviceId,pin}）
     private func controlToken(authToken: AuthToken) async throws -> String {
+        guard !configuration.pin.isEmpty else { throw APIError.missingChinaPIN }
         if let cached = cachedControlToken, cached.expiry > Date() { return cached.token }
 
         // 单飞：status / location / rawStatus 等请求并发触发时，只做一次 PIN 交换
@@ -1086,7 +1423,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
     private func exchangeControlToken(authToken: AuthToken) async throws -> String {
         if let cached = cachedControlToken, cached.expiry > Date() { return cached.token }
         let pin = configuration.pin
-        guard !pin.isEmpty else { throw APIError(message: "远程控制需要 PIN") }
+        guard !pin.isEmpty else { throw APIError.missingChinaPIN }
         let (_, resp, _) = try await performJSONRequest(
             url: userAPI + "pin", method: .PUT,
             headers: businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken),
@@ -1103,6 +1440,146 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         let expires = Date().addingTimeInterval(max(30, ttl - 30))   // 提前 30s 续期
         cachedControlToken = (token, expires)
         return token
+    }
+
+    public func fetchCPWIdentity(vehicleId: String, accessToken: String) async throws
+        -> (index: Int?, picture: Data?) {
+        let entity = try await readCPWSettingsEntity(cpwSettingsProfilePath(for: vehicleId),
+                                                     headers: cpwSettingsHeaders(accessToken))
+        let info = entity["profileInfo"] as? [String: Any] ?? [:]
+        let index = info["profileIndex"] as? Int ?? (info["profileIndex"] as? String).flatMap(Int.init)
+        return (index, Self.pictureData(info) ?? Self.pictureData(entity))
+    }
+
+    /// A nil vehicle selects the account picture. Keep image payloads out of HTTP logs.
+    public func fetchCPWPicture(vehicleId: String?, accessToken: String) async throws -> Data? {
+        var path = "/api/v1/cpw/picture"
+        if let vehicleId {
+            _ = try cpwSettingsProfilePath(for: vehicleId)
+            path = "/api/v1/cpw/vehicles/\(vehicleId)/profile/picture"
+        }
+        guard let url = URL(string: baseURL + path) else { throw KiaUserCenterError.invalidImageData }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.allHTTPHeaderFields = cpwSettingsHeaders(accessToken)
+        let (data, response) = try await DirectHTTPLog.data(for: request, account: accountId, type: .userCenter, destination: logSink, vehicle: true)
+        await KiaResponseArchive.shared.record(data, response, request: request, account: accountId)
+        return try Self.avatarResponse(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    static func avatarResponse(_ data: Data, status: Int) throws -> Data? {
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let code = root["resultCode"].map { String(describing: $0) }
+        if code == "5017" { return nil }
+        if code == "5003" { throw KiaUserCenterError.serverError(status, "车辆头像服务暂不可用（5003）") }
+        guard status == 200, root["resultType"] as? String == "S" else {
+            throw KiaUserCenterError.serverError(status, nil)
+        }
+        let entity = root["responseEntity"] as? [String: Any] ?? ["profilePicture": root["responseEntity"] as? String ?? ""]
+        guard let image = pictureData(entity) else { throw KiaUserCenterError.invalidImageData }
+        return image
+    }
+
+    static func pictureData(_ entity: [String: Any]) -> Data? {
+        for key in ["profilePicture", "profileImage", "picture", "image", "avatar", "imageData"] {
+            guard let value = entity[key] as? String, !value.isEmpty, value.utf8.count <= 5_000_000 else { continue }
+            let encoded = value.hasPrefix("data:image/") ? value.components(separatedBy: ";base64,").last : value
+            if let encoded, let data = Data(base64Encoded: encoded.filter { !$0.isWhitespace }), !data.isEmpty { return data }
+        }
+        return nil
+    }
+
+    /// Only GETs the profile and metadata. Keep the multi-megabyte menu out of HTTP logs.
+    public func fetchCPWSettings(vehicleId: String, accessToken: String) async throws -> KiaCPWSettings {
+        let path = try cpwSettingsProfilePath(for: vehicleId)
+        let headers = cpwSettingsHeaders(accessToken)
+        let profile = try await readCPWSettingsEntity(path, headers: headers)
+        let native = KiaCPWSettings.categoryEntry("presentSetupList", in: profile)?["metaDataVersion"] as? String == "1.0.0"
+        let metadata = native ? nil : try? await readCPWSettingsEntity("/api/v1/cpw/metadata/latest", headers: headers)
+        try Task.checkCancellation()
+        return try KiaCPWSettings.make(profile: profile, metadata: metadata)
+    }
+
+    public func updateCPWSettings(vehicleId: String, accessToken: String,
+                                  baseline: KiaCPWSettings, changes: [String: String]) async throws -> KiaCPWSettings {
+        guard !changes.isEmpty else { return baseline }
+        let path = try cpwSettingsProfilePath(for: vehicleId)
+        let headers = cpwSettingsHeaders(accessToken)
+        let profile = try await readCPWSettingsEntity(path, headers: headers)
+        let metadata = baseline.usesNativeProfile ? nil : try await readCPWSettingsEntity("/api/v1/cpw/metadata/latest", headers: headers)
+        let current = try KiaCPWSettings.make(profile: profile, metadata: metadata)
+        guard current.usesNativeProfile || !current.metadataUnavailable, current.profileVersion == baseline.profileVersion,
+              current.metadataVersion == baseline.metadataVersion else {
+            throw KiaCPWSettings.Failure.staleSettings
+        }
+        guard let present = KiaCPWSettings.categoryEntry("presentSetupList", in: profile),
+              let version = current.profileVersion, let fileName = present["fileName"] as? String,
+              !fileName.isEmpty else { throw KiaCPWSettings.Failure.missingProfile }
+        let profileIndex = (profile["profileInfo"] as? [String: Any])?["profileIndex"] as? Int
+        guard let profileIndex else { throw KiaCPWSettings.Failure.missingProfile }
+        var payload: [String: Any] = current.usesNativeProfile
+            ? try current.nativePayload(changes: changes, profileIndex: profileIndex)
+            : ["profileIndex": profileIndex, "unixTimeStamp": 0]
+        for (key, code) in changes {
+            guard let row = current.rows.first(where: { $0.key == key }),
+                  row.rawValue == baseline.rows.first(where: { $0.key == key })?.rawValue else {
+                throw KiaCPWSettings.Failure.staleSettings
+            }
+            let allowed = row.options.filter { $0.code == code && $0.title != nil }
+            guard allowed.count == 1, !row.isNotApplicable, let value = Int(code) else {
+                throw KiaCPWSettings.Failure.invalidSelection
+            }
+            payload[key] = value
+        }
+
+        try Task.checkCancellation()
+        let token = AuthToken(accessToken: "Bearer " + accessToken, refreshToken: "", expiresAt: .distantFuture)
+        let (accepted, _) = await saveCPWSetup(vehicleId: vehicleId, authToken: token,
+                                               values: payload, metaDataVersion: version, fileName: fileName)
+        guard accepted,
+              let data = try? await readCPWSettingsEntity(path, headers: headers),
+              let saved = try? KiaCPWSettings.make(profile: data, metadata: metadata) else {
+            throw KiaCPWSettings.Failure.unconfirmedSave
+        }
+        guard let queued = KiaCPWSettings.categoryEntry("changedSetupList", in: data),
+              let queuedValues = try? KiaCPWSettings.rawSettings(from: queued),
+              changes.allSatisfy({ key, code in
+                  (queuedValues[key] as? NSNumber)?.stringValue == code || (queuedValues[key] as? String) == code
+              }) else {
+            throw KiaCPWSettings.Failure.rejectedSave
+        }
+        return saved
+    }
+
+    func cpwSettingsProfilePath(for vehicleId: String) throws -> String {
+        guard vehicleId.range(of: #"^[A-Za-z0-9_-]{1,80}$"#, options: .regularExpression) != nil else {
+            throw KiaCPWSettings.Failure.invalidVehicle
+        }
+        return "/api/v1/cpw/vehicles/\(vehicleId)/profile?profileCategory=00,10,20"
+    }
+
+    func cpwSettingsHeaders(_ accessToken: String) -> [String: String] {
+        var headers = businessHeaders(deviceId: currentDeviceId, token: "Bearer " + accessToken)
+        headers["ccsp-requester"] = "ccsp.cpw.web"
+        headers["Offset"] = "8"
+        return headers
+    }
+
+    private func readCPWSettingsEntity(_ path: String, headers: [String: String]) async throws -> [String: Any] {
+        guard let url = URL(string: baseURL + path) else { throw KiaCPWSettings.Failure.invalidResponse }
+        var request = URLRequest(url: url, timeoutInterval: 25)
+        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        let (data, response) = try await DirectHTTPLog.data(for: request, account: accountId, type: .userCenter, destination: logSink, vehicle: true)
+        await KiaResponseArchive.shared.record(data, response, request: request, account: accountId)
+        guard let http = response as? HTTPURLResponse else { throw KiaCPWSettings.Failure.invalidResponse }
+        guard http.statusCode == 200 else { throw KiaCPWSettings.Failure.http(http.statusCode) }
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw KiaCPWSettings.Failure.invalidResponse
+        }
+        if root["resultCode"] as? String == "5016" { throw KiaCPWSettings.Failure.missingProfile }
+        guard root["resultType"] as? String == "S", let entity = root["responseEntity"] as? [String: Any] else {
+            throw KiaCPWSettings.Failure.invalidResponse
+        }
+        return entity
     }
 
     /// 读取 profile 原始条目（含 metaDataVersion / fileName / 解码后的 setupFile）
@@ -1143,7 +1620,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                              fileName: String) async -> (ok: Bool, message: String) {
         var h = businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken)
         h["ccsp-requester"] = "ccsp.cpw.web"
-        h["offset"] = String(TimeZone.current.secondsFromGMT() / 3600)
+        h["Offset"] = "8"
 
         guard let data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]) else {
             return (false, "设定序列化失败")
@@ -1157,21 +1634,21 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                 "category": "00",
                 "fileName": fileName,
                 "metaDataVersion": metaDataVersion,
-                "savedTime": ["offset": TimeZone.current.secondsFromGMT() / 3600,
+                "savedTime": ["offset": 8,
                               "utc": fmt.string(from: Date())],
                 "setupFile": b64,
             ]]
         ]
-        guard let (_, resp, _) = try? await performJSONRequest(
+        guard let (_, resp, http) = try? await performJSONRequest(
             url: baseURL + "/api/v1/cpw/vehicles/\(vehicleId)/profile",
             method: .POST, headers: h, body: body,
             requestType: .sendCommand, vin: vehicleId)
         else { return (false, "请求失败（网络或登录会话异常）") }
 
-        let ok = (resp["resultType"] as? String) == "S"
+        let ok = http.statusCode == 200 && (resp["resultType"] as? String) == "S"
         let code = (resp["resultCode"] as? String) ?? "-"
         let desc = (resp["resultDescription"] as? String) ?? ""
-        return (ok, ok ? "已下发到车机，待车辆应用后生效" : "写入失败 \(code) \(desc)")
+        return (ok, ok ? "服务端已受理，尚未确认车辆应用" : "写入失败 \(code) \(desc)")
     }
 
     /// 读取车辆已保存的用户设定（CPW profile → setupFile base64 → JSON）
@@ -1180,9 +1657,10 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         var h = businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken)
         h["ccsp-requester"] = "ccsp.cpw.web"
         h["offset"] = String(TimeZone.current.secondsFromGMT() / 3600)
-        guard let (_, resp, _) = try? await performJSONRequest(
+        guard let (_, resp, http) = try? await performJSONRequest(
             url: baseURL + "/api/v1/cpw/vehicles/\(vehicleId)/profile?profileCategory=00,10,20",
             headers: h, requestType: .fetchVehicleStatus, vin: vehicleId),
+              http.statusCode == 200, resp["resultType"] as? String == "S",
               let entity = resp["responseEntity"] as? [String: Any],
               let list = entity["presentSetupList"] as? [[String: Any]],
               let first = list.first,
@@ -1199,48 +1677,39 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         var h = businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken)
         h["ccsp-requester"] = "ccsp.cpw.web"
         h["offset"] = String(TimeZone.current.secondsFromGMT() / 3600)
-        guard let (_, resp, _) = try? await performJSONRequest(
+        guard let (_, resp, http) = try? await performJSONRequest(
             url: baseURL + "/api/v1/cpw/vehicles/\(vehicleId)/profile?profileCategory=00,10,20",
             headers: h, requestType: .fetchVehicleStatus, vin: vehicleId)
         else { return false }
-        return (resp["resultType"] as? String) == "S" || (resp["resultCode"] as? String) == "0000"
+        return http.statusCode == 200 && resp["resultType"] as? String == "S"
     }
 
-    /// v2 实时状态（需要 PIN→controlToken）；失败返回 nil 以便回退 v1 缓存
-    private func fetchStatusV2(_ vehicle: Vehicle, _ authToken: AuthToken) async -> VehicleStatus? {
-        guard !configuration.pin.isEmpty else { return nil }
-        guard let h = try? await v2ControlHeaders(authToken) else { return nil }
-        guard let (_, resp, _) = try? await performJSONRequest(
-            url: "https://\(Self.baseDomain)/api/v2/spa/vehicles/\(vehicle.regId)/status",
-            headers: h, requestType: .fetchVehicleStatus, vin: vehicle.vin) else { return nil }
-        guard let resMsg = resp["resMsg"] as? [String: Any] else { return nil }
-        let payload = (resMsg["status"] as? [String: Any]) ?? resMsg
-        guard var status = try? Self.parseVehicleStatus(payload, vin: vehicle.vin) else { return nil }
-        // v2 状态成功后也要回填位置（否则提前 return 会导致收不到位置）
-        if let loc = await fetchLocationV2(vehicle, authToken) {
-            status.location = loc
-        } else if let loc = try? await fetchLocation(for: vehicle, authToken: authToken) {
-            status.location = loc
+    /// Explicit refresh on China vehicles, including non-CCS2 DL3C.
+    /// A failed live read must not be replaced by a successful stale /status/latest response.
+    public func refreshChinaVehicle(_ vehicle: Vehicle, authToken: AuthToken) async throws -> VehicleStatus {
+        if currentDeviceId.isEmpty {
+            currentDeviceId = try await registerDeviceWith(token: authToken.accessToken)
         }
+        let headers = try await v2ControlHeaders(authToken)
+        try Task.checkCancellation()
+        async let point = try? liveLocation(vehicle, headers: headers)
+        let (_, response, http) = try await performJSONRequest(
+            url: spaAPIv2 + "vehicles/\(vehicle.regId)/status", headers: headers,
+            requestType: .fetchVehicleStatus, vin: vehicle.vin, statusTimeout: 28)
+        try Self.checkMsg(response)
+        let payload = try KiaServiceQuery.payload(response, status: http.statusCode)
+        var status = try Self.parseVehicleStatus(payload, vin: vehicle.vin)
+        if let location = await point { status.location = location }
+        try Task.checkCancellation()
         return status
     }
 
-    /// v2 实时位置（需要 controlToken）
-    private func fetchLocationV2(_ vehicle: Vehicle, _ authToken: AuthToken) async -> VehicleStatus.Location? {
-        guard !configuration.pin.isEmpty else { return nil }
-        guard let h = try? await v2ControlHeaders(authToken) else { return nil }
-        guard let (_, resp, _) = try? await performJSONRequest(
-            url: "https://\(Self.baseDomain)/api/v2/spa/vehicles/\(vehicle.regId)/location",
-            headers: h, requestType: .fetchVehicleStatus, vin: vehicle.vin) else { return nil }
-        guard let resMsg = resp["resMsg"] as? [String: Any],
-              let coord = resMsg["coord"] as? [String: Any] else {
-            NSLog("%@", "[KiaLoc] v2 no coord: \(resp)")
-            return nil
-        }
-        let lat = (coord["lat"] as? Double) ?? (coord["lat"] as? NSNumber)?.doubleValue ?? 0
-        let lon = (coord["lon"] as? Double) ?? (coord["lon"] as? NSNumber)?.doubleValue ?? 0
-        NSLog("%@", "[KiaLoc] v2 coord=\(coord) -> \(lat),\(lon)")
-        return VehicleStatus.Location(latitude: lat, longitude: lon)
+    private func liveLocation(_ vehicle: Vehicle, headers: [String: String]) async throws -> VehicleStatus.Location? {
+        let (_, response, http) = try await performJSONRequest(
+            url: spaAPIv2 + "vehicles/\(vehicle.regId)/location", headers: headers,
+            requestType: .fetchVehicleStatus, vin: vehicle.vin, statusTimeout: 28)
+        try Self.checkMsg(response)
+        return Self.locationPoint(try KiaServiceQuery.payload(response, status: http.statusCode))
     }
 
     /// v2 接口专用头：Authorization/AuthorizationCCSP 都用 PIN 换来的 controlToken
@@ -1255,7 +1724,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         return h
     }
 
-    private func controlHeaders(_ authToken: AuthToken, _ ccs2: Bool) async throws -> [String: String] {
+    func controlHeaders(_ authToken: AuthToken, _ ccs2: Bool) async throws -> [String: String] {
         // 中国区控车全部走 v2，必须带 PIN 换来的 controlToken（PR#243 getVehicleHttpService）
         return try await v2ControlHeaders(authToken)
     }
@@ -1267,29 +1736,26 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                        : spaAPIv2 + "vehicles/\(vehicle.regId)/control/door"
         let body: [String: Any] = ccs2 ? ["command": action]
             : ["action": action, "deviceId": currentDeviceId]
-        let (_, resp, _) = try await performJSONRequest(
+        let (_, resp, http) = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(token, ccs2), body: body,
             requestType: .sendCommand, vin: vehicle.id)
-        return try Self.checkMsg(resp)
+        return try Self.acceptedIdentifier(resp, status: http.statusCode)
     }
 
-    private func engineCommand(start: Bool, opts: ClimateOptions?, vehicle: Vehicle, token: AuthToken) async throws -> String {
-        let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
+    static func engineBody(start: Bool, opts: ClimateOptions?, ccs2: Bool) -> [String: Any] {
         let o = opts ?? ClimateOptions()
-        let tempC = o.temperature.value > 0 ? o.temperature.value : 21.0
+        let tempC: Double = if case .celsius(let c) = o.kiaSceneLevel { Double(c) } else { 22 }
         let body: [String: Any]
-        let url: String
         if ccs2 {
             // EngineStartCCS2 / StringCommand(stop)
-            url = spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/engine"
             if start {
                 body = [
                     "airPurifierControl": 0,
                     "command": "start",
                     "drvSeatLoc": "L",
-                    "heating1": 0,
-                    "hvacCtrl": 1,
-                    "hvacTemp": String(Int(tempC)),
+                    "heating1": o.climate && o.rearDefrostEnabled ? 1 : 0,
+                    "hvacCtrl": o.climate ? 1 : 0,
+                    "hvacTemp": o.kiaExtreme.map { $0 == .low ? "Low" : "High" } ?? String(Int(tempC)),
                     "hvacTempType": 1,
                     "ignitionDuration": o.duration,
                     "ims": 0,
@@ -1299,14 +1765,13 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                     "sideRearMirrorHeating": 0,
                     "strgWhlHeating": o.steeringWheel,
                     "tempUnit": "C",
-                    "windshieldFrontDefogState": o.defrost,
+                    "windshieldFrontDefogState": o.climate && o.defrost,
                     "windshieldFrontHeatState": 0]
             } else {
                 body = ["command": "stop"]
             }
         } else {
             // 普通: EngineStart{action,hvacType,options,tempCode,unit} / EngineStop{action}
-            url = spaAPIv2 + "vehicles/\(vehicle.regId)/control/engine"
             if start {
                 body = [
                     "action": "start",
@@ -1314,8 +1779,8 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                     "options": [
                         "airCtrl": o.climate ? 1 : 0,
                         "airPurifierControl": 0,
-                        "defrost": o.defrost,
-                        "heating1": 0,
+                        "defrost": o.climate && o.defrost,
+                        "heating1": o.climate && o.rearDefrostEnabled ? 1 : 0,
                         "igniOnDuration": o.duration,
                         "ims": 0,
                         "seatHeaterVentInfo": ["drvSeatHeatState": o.frontLeftSeat,
@@ -1323,37 +1788,42 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
                                                "rlSeatHeatState": o.rearLeftSeat,
                                                "rrSeatHeatState": o.rearRightSeat]
                     ],
-                    "tempCode": Self.cnTempCode(tempC),
+                    "tempCode": o.kiaExtreme.map { $0 == .low ? KiaEngineReservation.TemperatureLevel.low.hexValue : KiaEngineReservation.TemperatureLevel.high.hexValue } ?? Self.cnTempCode(tempC),
                     "unit": "C"]
             } else {
                 body = ["action": "stop"]
             }
         }
-        let (_, resp, _) = try await performJSONRequest(
+        return body
+    }
+
+    public func startWithReceipt(vehicle: Vehicle, options: ClimateOptions, token: AuthToken) async throws -> String {
+        try await engineCommand(start: true, opts: options, vehicle: vehicle, token: token)
+    }
+
+    private func engineCommand(start: Bool, opts: ClimateOptions?, vehicle: Vehicle, token: AuthToken) async throws -> String {
+        let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
+        let body = Self.engineBody(start: start, opts: opts, ccs2: ccs2)
+        let path = ccs2 ? "ccs2/control/engine" : "control/engine"
+        let url = spaAPIv2 + "vehicles/\(vehicle.regId)/\(path)"
+        let (_, resp, http) = try await performJSONRequest(
             url: url, method: .POST, headers: try await controlHeaders(token, ccs2), body: body,
             requestType: .sendCommand, vin: vehicle.id)
-        return try Self.checkMsg(resp)
+        return try Self.acceptedIdentifier(resp, status: http.statusCode)
     }
 
-    private func chargeCommand(start: Bool, vehicle: Vehicle, token: AuthToken) async throws -> String {
-        // 普通: ImmediateCharge{action}; CCS2: ImmediateChargeCCS2{command,chargeRatio}
-        let ccs2 = vehicle.marketOptions?.ccs2Supported ?? false
-        let url = ccs2 ? spaAPIv2 + "vehicles/\(vehicle.regId)/ccs2/control/charge"
-                       : spaAPIv2 + "vehicles/\(vehicle.regId)/control/charge"
-        let body: [String: Any] = ccs2
-            ? ["command": start ? "start" : "stop", "chargeRatio": 100]
-            : ["action": start ? "start" : "stop", "deviceId": currentDeviceId]
-        let (_, resp, _) = try await performJSONRequest(
-            url: url, method: .POST, headers: try await controlHeaders(token, ccs2),
-            body: body, requestType: .sendCommand, vin: vehicle.id)
-        return try Self.checkMsg(resp)
-    }
 
-    // MARK: - 解析状态（字段对应 VehicleStatusG2: doorLock/doorOpen/engine/airTemp/defrost/odometer/fuelLevel/evStatus）
+    // MARK: - 解析状态（字段对应 VehicleStatusG2: doorLock/doorOpen/engine/airTemp/defrost/odometer/fuelLevel）
     /// 解码官方 airTemp 十六进制值（如 "FEH"）：
     /// 取前两位 hex；0/1/255=无值；<=2 或 >=32 视为无效；摄氏=hex*0.5+16，华氏=hex+59
-    static func decodeAirTemp(_ raw: String?, unit: Int) -> Double? {
+    nonisolated static func decodeAirTemp(_ raw: String?, unit: Int) -> Double? {
         guard let raw = raw, raw.count >= 2 else { return nil }
+        guard unit == 0 || unit == 1 else { return nil }
+        if !raw.uppercased().hasSuffix("H"), let degrees = Double(raw) {
+            let bounds: ClosedRange<Double> = unit == 0 ? 16...32 : 59...90
+            return bounds.contains(degrees) ? degrees : nil
+        }
+        guard raw.count == 3, raw.uppercased().hasSuffix("H") else { return nil }
         let hex = String(raw.prefix(2))
         guard let v = Int(hex, radix: 16) else { return nil }
         if v == 0 || v == 1 || v == 255 { return nil }
@@ -1361,33 +1831,41 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         return unit == 0 ? Double(v) * 0.5 + 16.0 : Double(v) + 59.0
     }
 
-    static func parseVehicleStatus(_ r: [String: Any], vin: String) throws -> VehicleStatus {
+    static func parseVehicleStatus(_ envelope: [String: Any], vin: String) throws -> VehicleStatus {
+        let r = envelope["status"] as? [String: Any] ?? envelope
         func intVal(_ v: Any?) -> Int? { (v as? Int) ?? (v as? NSNumber)?.intValue ?? Int(v as? String ?? "") }
         func dblVal(_ v: Any?) -> Double? { (v as? Double) ?? (v as? NSNumber)?.doubleValue ?? Double(v as? String ?? "") }
         func boolVal(_ v: Any?) -> Bool? { (v as? Bool) ?? ((v as? Int).map { $0 != 0 }) }
         func dict(_ k: String) -> [String: Any]? { r[k] as? [String: Any] }
 
-        let locked = boolVal(r["doorLock"])
-        let engineOn = boolVal(r["engine"])
+        let locked = switchValue(r["doorLock"])
+        func switchValue(_ value: Any?) -> Bool? {
+            switch value.map({ String(describing: $0).lowercased() }) {
+            case "true", "1": true
+            case "false", "0": false
+            default: nil
+            }
+        }
+        let engineOn = switchValue(r["engine"])
         let defrost = boolVal(r["defrost"]) ?? false
         let acc = boolVal(r["acc"])
 
         // 门开
         var door: VehicleStatus.DoorStatus? = nil
-        if let d = dict("doorOpen") {
-            door = VehicleStatus.DoorStatus(
-                frontLeft: (intVal(d["frontLeft"]) ?? 0) != 0,
-                frontRight: (intVal(d["frontRight"]) ?? 0) != 0,
-                backLeft: (intVal(d["backLeft"]) ?? 0) != 0,
-                backRight: (intVal(d["backRight"]) ?? 0) != 0)
+        if let d = dict("doorOpen"),
+           let frontLeft = boolVal(d["frontLeft"]), let frontRight = boolVal(d["frontRight"]),
+           let backLeft = boolVal(d["backLeft"]), let backRight = boolVal(d["backRight"]) {
+            door = VehicleStatus.DoorStatus(frontLeft: frontLeft, frontRight: frontRight,
+                                            backLeft: backLeft, backRight: backRight)
         }
         // 空调 (airTemp{value,unit,hvacTempType})
         let air = dict("airTemp")
         let rawTemp = (air?["value"] as? String) ?? (air?["value"] as? NSNumber)?.stringValue
         let decodedTemp = Self.decodeAirTemp(rawTemp, unit: intVal(air?["unit"]) ?? 0)
         let tempVal = decodedTemp.map { String(format: "%.1f", $0) } ?? "0"
-        // 温度无效（如 FE=254）时视为空调未运行，避免显示错误温度
-        let airCtrlOn = (boolVal(r["airCtrlOn"]) ?? false) && (decodedTemp != nil)
+        // The switch remains valid even if the set point is unavailable (00H/FEH).
+        let airSwitch = switchValue(r["airCtrlOn"])
+        let airCtrlOn = airSwitch ?? false
         let climate = VehicleStatus.ClimateStatus(
             defrostOn: defrost,
             airControlOn: airCtrlOn,
@@ -1396,59 +1874,94 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
         // 里程
         let odo = dblVal(dict("odometer")?["value"])
         // 油量 + 续航(dte)
-        let fuelLevel = intVal(r["fuelLevel"])
+        let fuelLevel = intVal(r["fuelLevel"]).flatMap { (0...100).contains($0) ? $0 : nil }
         let dte = dblVal(dict("dte")?["value"])
-        let gasRange = fuelLevel.map {
-            VehicleStatus.FuelRange(range: Distance(length: dte ?? 0, units: .kilometers), percentage: Double($0))
+        let gasRange: VehicleStatus.FuelRange? = if let fuelLevel, let dte, fuelLevel >= 0, dte >= 0 {
+            .init(range: .init(length: dte, units: .kilometers), percentage: Double(fuelLevel))
+        } else { nil }
+        let openings = dict("windowOpen2")
+        let legacyWindows = dict("windowOpen")
+        func windowFlag(_ key: String) -> Bool? {
+            if let openings {
+                guard let level = intVal(openings[key]), (0...3).contains(level) else { return nil }
+                return level > 0
+            }
+            return boolVal(legacyWindows?[key])
         }
-        // EV (batteryStatus%, batteryCharge, batteryPlugin, remainTime)
-        let ev: VehicleStatus.EVStatus? = dict("evStatus").map { e in
-            let batt = intVal(e["batteryStatus"]) ?? 0
-            let charging = boolVal(e["batteryCharge"]) ?? false
-            let plugin = intVal(e["batteryPlugin"]) ?? 0
-            let plug: VehicleStatus.PlugType = plugin == 1 ? .dcCharger : (plugin >= 2 ? .acCharger : .unplugged)
-            let rtMin = intVal(dict("remainTime")?["value"])
-            let evR = (e["drvDistance"] as? [[String: Any]])?.first
-            let evRangeVal = dblVal((evR?["rangeByFuel"] as? [String: Any])?["evModeRange"].flatMap { ($0 as? [String: Any])?["value"] })
-            return VehicleStatus.EVStatus(
-                charging: charging, chargeSpeed: 0,
-                evRange: VehicleStatus.FuelRange(range: Distance(length: evRangeVal ?? 0, units: .kilometers), percentage: Double(batt)),
-                plugType: plug,
-                chargeTime: .seconds(Double((rtMin ?? 0) * 60)))
-        }
+        let flWin = windowFlag("frontLeft")
+        let frWin = windowFlag("frontRight")
+        let blWin = windowFlag("backLeft")
+        let brWin = windowFlag("backRight")
+        let windowStatus: VehicleStatus.WindowStatus? = if let flWin, let frWin, let blWin, let brWin {
+            .init(frontLeft: flWin, frontRight: frWin, backLeft: blWin, backRight: brWin)
+        } else { nil }
+        let windows = [flWin, frWin, blWin, brWin].compactMap { $0 }
+        let windowsOpen: Bool? = windows.contains(true) ? true : (windows.count == 4 ? false : nil)
         // 位置 GPSDetailG2.coord{lat,lon}
-        var loc = VehicleStatus.Location(latitude: 0, longitude: 0)
-        if let c = dict("gps")?["coord"] as? [String: Any] {
-            loc = .init(latitude: dblVal(c["lat"]) ?? 0, longitude: dblVal(c["lon"]) ?? 0)
-        }
-        // 胎压警告 (tirePressureLamp any != 0)
+        let loc = locationPoint(r) ?? .init(latitude: 0, longitude: 0)
+        // 胎压灯只有 1 表示告警。全车灯与逐轮灯独立。
         var tireWarn: VehicleStatus.TirePressureWarning? = nil
-        if let tp = dict("tirePressureLamp") {
-            tireWarn = VehicleStatus.TirePressureWarning(
-                frontLeft: (intVal(tp["tirePressureLampFL"]) ?? 0) != 0,
-                frontRight: (intVal(tp["tirePressureLampFR"]) ?? 0) != 0,
-                rearLeft: (intVal(tp["tirePressureLampRL"]) ?? 0) != 0,
-                rearRight: (intVal(tp["tirePressureLampRR"]) ?? 0) != 0,
-                all: (intVal(tp["tirePressureLampAll"]) ?? 0) != 0)
+        if let tp = dict("tirePressureLamp"),
+           let frontLeft = switchValue(tp["tirePressureLampFL"]), let frontRight = switchValue(tp["tirePressureLampFR"]),
+           let rearLeft = switchValue(tp["tirePressureLampRL"]), let rearRight = switchValue(tp["tirePressureLampRR"]) {
+            tireWarn = .init(frontLeft: frontLeft, frontRight: frontRight, rearLeft: rearLeft, rearRight: rearRight,
+                             all: switchValue(tp["tirePressureLampAll"]) ?? false)
         }
-        // 电池12V (battery.batSoc 不是12V; batSignalReferenceValue->batAlert/warning)
-        let batSoc = intVal(dict("battery")?["batSoc"])
+        // China batSoc is an unscaled byte. Do not feed it into percentage displays.
 
-        return VehicleStatus(
+        var status = VehicleStatus(
             vin: vin,
             gasRange: gasRange,
-            evStatus: ev,
+            evStatus: nil,
             location: loc,
             lockStatus: .init(locked: locked),
             climateStatus: climate,
             odometer: odo.map { Distance(length: $0, units: .kilometers) },
-            battery12V: batSoc,
+            syncDate: parseReportTimestamp(envelope) ?? parseReportTimestamp(r),
             doorOpen: door,
+            windowOpen: windowStatus,
             trunkOpen: boolVal(r["trunkOpen"]),
             hoodOpen: boolVal(r["hoodOpen"]),
+            sunroofOpen: boolVal(r["sunroofOpen"]),
             tirePressureWarning: tireWarn,
             engineOn: engineOn,
             accessoryOn: acc)
+        status.reportedOnline = boolVal(r["vehicleOnline"] ?? r["online"])
+        status.cabinStatus = .init(
+            engineOn: engineOn,
+            airControlOn: airSwitch,
+            setPoint: decodedTemp.map { Temperature(value: $0, units: .init(intVal(air?["unit"]))) },
+            fuelPercent: fuelLevel.map(Double.init),
+            defrostOn: boolVal(r["defrost"]),
+            steeringWheelHeatingOn: intVal(r["steerWheelHeat"]).map { $0 != 0 },
+            mirrorHeating: boolVal(r["sideRearMirrorHeating"]),
+            rearWindowHeating: boolVal(r["sideBackWindowHeat"]),
+            seatHeatStates: dict("seatHeaterVentInfo")?.compactMapValues { intVal($0) },
+            windowsOpen: windowsOpen)
+        let fields = KiaVehicleReading.decodedFields(r)
+        status.cabinStatus?.kiaFaults = KiaDiagnostic.faults(fields["dtcAutocare"])
+        status.cabinStatus?.kiaBattery = KiaAuxiliaryBattery(fields["battery"])
+        status.cabinStatus?.kiaReadings = KiaVehicleReading.status(fields)
+        status.hasClimateReading = airSwitch != nil && decodedTemp != nil
+        guard locked != nil || engineOn != nil || acc != nil || door != nil || windowStatus != nil || gasRange != nil || windowsOpen != nil ||
+              odo != nil || status.trunkOpen != nil || status.hoodOpen != nil || status.sunroofOpen != nil ||
+              airSwitch != nil || fuelLevel != nil || status.reportedOnline != nil || loc.hasCoordinates ||
+              status.cabinStatus?.kiaFaults != nil || status.cabinStatus?.kiaBattery != nil || status.cabinStatus?.kiaReadings?.isEmpty == false else {
+            throw APIError(message: "中国区状态响应缺少有效车辆字段")
+        }
+        return status
+    }
+
+    private static func parseReportTimestamp(_ payload: [String: Any]) -> Date? {
+        guard let raw = payload["latestUpdateTime"] ?? payload["lastUpdateTime"] ?? payload["vehicleStatusTime"] else { return nil }
+        let value = String(describing: raw)
+        if let date = ISO8601DateFormatter().date(from: value) { return date }
+        guard value.count == 14, value.utf8.allSatisfy({ (48 ... 57).contains($0) }) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyyMMddHHmmss"
+        return formatter.date(from: value)
     }
 
     /// CN 温度范围 14.0~29.5°C，步长0.5；tempCode = index 的十六进制大写补3位(如 "00H","0AH")
@@ -1469,10 +1982,15 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
     static func checkMsg(_ resp: [String: Any]) throws -> String {
         // 统一错误码 → 可操作提示
         let errCode = (resp["errCode"] as? String) ?? (resp["retCode"] as? String)
-        if let ec = errCode, ec != "S" && ec != "0" {
+        if let ec = errCode, !["S", "0", "0000"].contains(ec) {
             throw APIError(message: Self.humanError(ec, resp), errorType: Self.errorType(for: ec))
         }
-        return (resp["msgId"] as? String) ?? ""
+        return commandID(resp)
+    }
+
+    private static func commandID(_ resp: [String: Any]) -> String {
+        let messageID = resp["msgId"] ?? (resp["resMsg"] as? [String: Any])?["msgId"]
+        return (messageID as? String) ?? (messageID as? NSNumber)?.stringValue ?? ""
     }
 
     /// 错误码 → 用户可读提示
@@ -1495,7 +2013,7 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
     }
 
     // MARK: - Headers / State（对应 Python）
-    private func businessHeaders(deviceId: String?, token: String?) -> [String: String] {
+    func businessHeaders(deviceId: String?, token: String?) -> [String: String] {
         var h = [
             "ccsp-service-id": Self.serviceId,
             "ccsp-application-id": currentAppId,
@@ -1547,3 +2065,251 @@ public final class KiaChinaAPIClient: APIClientBase, APIClientProtocol {
 // 3. 状态/车辆解析映射到 BetterBlueKit 的 VehicleStatus/Vehicle 模型（字段见项目 07-docs/DATA_MODELS.md）。
 // 4. HTTP get/postJSON/getRaw 等底层需接 APIClientBase/URLSession（本骨架省略实现）。
 // 5. 需要在 APIClientFactory 注册 case (brand:.kia, region:.china) -> KiaChinaAPIClient()。
+
+
+#if DEBUG
+extension KiaChinaAPIClient {
+    /// Runs only the reads in DSH Phase A using the selected BetterBlue vehicle.
+    public func runK5HandoffReads(vehicle: Vehicle, authToken: AuthToken, nccwOnly: Bool = false) async -> [[String: Any]] {
+        let vin = vehicle.vin
+        guard !vin.isEmpty, !currentDeviceId.isEmpty,
+              !authToken.accessToken.isEmpty else {
+            return [["business": "prerequisites", "status": "NOT_RUN",
+                     "reason": "Missing vehicle, session or registered BetterBlue device"]]
+        }
+        let userHeaders = businessHeaders(deviceId: currentDeviceId, token: authToken.accessToken)
+        let claims = Self.jwtClaims(authToken.accessToken)
+        let ccspHeaders = ccspUserHeaders(authToken.accessToken)
+        var cpwHeaders = userHeaders
+        cpwHeaders["ccsp-requester"] = "ccsp.cpw.web"
+        cpwHeaders["Offset"] = "8"
+        var rows: [[String: Any]] = []
+
+        @discardableResult
+        func read(_ name: String, _ path: String, method: HTTPMethod = .GET,
+                  headers: [String: String], query: [URLQueryItem] = [],
+                  form: [URLQueryItem] = []) async -> [String: Any] {
+            guard !Task.isCancelled, var url = URLComponents(string: baseURL) else { return [:] }
+            url.path = path
+            url.queryItems = query.isEmpty ? nil : query
+            guard let requestURL = url.url else { return [:] }
+            var request = URLRequest(url: requestURL, timeoutInterval: 18)
+            request.httpMethod = method.rawValue
+            if !form.isEmpty {
+                let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._*")
+                func encode(_ value: String) -> String {
+                    value.addingPercentEncoding(withAllowedCharacters: allowed)?
+                        .replacingOccurrences(of: "%20", with: "+") ?? ""
+                }
+                request.httpBody = Data(form.map { encode($0.name) + "=" + encode($0.value ?? "") }
+                    .joined(separator: "&").utf8)
+            } else if method == .POST {
+                request.httpBody = Data("{}".utf8)
+            }
+            for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+            var row: [String: Any] = ["business": name, "method": method.rawValue]
+            if !form.isEmpty {
+                row["requestEncoding"] = "application/x-www-form-urlencoded"
+                row["bodyKeys"] = form.map(\.name)
+                row["tokenSource"] = "bare BetterBlue access token (probe)"
+            }
+            defer { rows.append(row) }
+            do {
+                let (data, response): (Data, URLResponse)
+                if name == "vehicle_status" {
+                    (data, response) = try await DirectHTTPLog.data(for: request, account: accountId, type: .userCenter, destination: logSink, vehicle: true)
+                } else {
+                    (data, response) = try await DirectHTTPLog.data(for: request, account: accountId, type: .userCenter, destination: logSink, delegate: form.isEmpty ? nil : HandoffNoRedirects())
+                }
+                await KiaResponseArchive.shared.record(data, response, request: request, account: accountId)
+                guard let http = response as? HTTPURLResponse else {
+                    row["status"] = "FAIL_TRANSPORT"
+                    return [:]
+                }
+                let decoded = try? JSONSerialization.jsonObject(with: data)
+                let body = (decoded as? [String: Any]) ?? (decoded as? [[String: Any]]).map { ["items": $0] } ?? [:]
+                if name == "vehicle_status", let error = body["error"] as? String {
+                    row["gatewayReportedEmptyUID"] = error.localizedCaseInsensitiveContains("empty user ID")
+                }
+                let contentType = http.mimeType ?? ""
+                row["httpStatus"] = http.statusCode
+                row["contentType"] = contentType
+                row["bytes"] = data.count
+                row["response"] = Self.handoffEvidence(body)
+                switch http.statusCode {
+                case 401, 403: row["status"] = "FAIL_AUTH"
+                case 400, 405, 422: row["status"] = "FAIL_PARAM"
+                case 404: row["status"] = "FAIL_ROUTE"
+                case 204: row["status"] = "EMPTY"
+                case 200..<300:
+                    row["status"] = contentType == "text/html" ? "HTML" : (body.isEmpty ? "EMPTY" : "RESPONSE")
+                default: row["status"] = "FAIL_HTTP"
+                }
+                return body
+            } catch {
+                row["status"] = "FAIL_TRANSPORT"
+                row["errorCode"] = (error as NSError).code
+                return [:]
+            }
+        }
+
+        func skipped(_ name: String, _ reason: String) {
+            rows.append(["business": name, "status": "NOT_RUN", "reason": reason])
+        }
+
+        let vehicles = await read("vehicle_list", "/api/v1/vehicles", headers: userHeaders)
+        let payload = vehicles["resMsg"] as? [String: Any] ?? vehicles
+        let matches = ["vehicles", "cars"]
+            .compactMap { payload[$0] as? [[String: Any]] }
+            .flatMap { $0 }
+            .filter { ($0["vin"] as? String)?.caseInsensitiveCompare(vin) == .orderedSame }
+        let vehicleIDs = Set(matches.compactMap { Self.handoffIdentifier($0["vehicleId"]) })
+        let cpwId = vehicleIDs.count == 1 ? vehicleIDs.first : Self.handoffIdentifier(vehicle.regId)
+        let carList = (vehicles["carList"] ?? payload["carList"]) as? [[String: Any]] ?? []
+        let listedCarIDs = Set(carList.compactMap { Self.handoffIdentifier($0["carId"]) })
+        var matchedCarIDs = Set(matches.compactMap { Self.handoffIdentifier($0["carId"]) })
+        if let cpwId, listedCarIDs.contains(cpwId) {
+            matchedCarIDs.insert(cpwId)
+        }
+        let carId = matchedCarIDs.count == 1 ? matchedCarIDs.first : nil
+        if Task.isCancelled { return rows }
+        guard !rows.isEmpty else { return rows }
+        rows[rows.count - 1]["matchedVINCount"] = matches.count
+        rows[rows.count - 1]["carListCount"] = carList.count
+        rows[rows.count - 1]["hasExplicitCarId"] = carId != nil
+        rows[rows.count - 1]["hasExplicitVehicleId"] = vehicleIDs.count == 1
+        if let carId, let cpwId {
+            rows[rows.count - 1]["identifiersDiffer"] = carId != cpwId
+        }
+        if !nccwOnly {
+            if let carId {
+                await read("vehicle_profile", "/api/v1/spa/vehicles/\(carId)/profile", headers: ccspHeaders)
+                await read("vehicle_status", "/api/v1/spa/vehicles/\(carId)/status/latest", headers: ccspHeaders)
+            } else {
+                skipped("vehicle_profile", "Vehicle list did not supply a unique carId for the selected VIN")
+                skipped("vehicle_status", "Vehicle list did not supply a unique carId for the selected VIN")
+            }
+            for i in rows.indices where ["vehicle_profile", "vehicle_status"].contains(rows[i]["business"] as? String ?? "") {
+                rows[i]["ccspRequestHeaders"] = ccspHeaders.keys.sorted()
+                rows[i]["jwtHasUID"] = (claims["uid"] as? String)?.isEmpty == false
+                rows[i]["brandHeaderVerified"] = false
+            }
+            let metadata = await read("cpw_metadata", "/api/v1/cpw/metadata/latest", headers: cpwHeaders)
+            if let entity = metadata["responseEntity"] as? [String: Any],
+               let encoded = entity["metaDataFile"] as? String,
+               let data = Data(base64Encoded: encoded),
+               let menu = try? JSONSerialization.jsonObject(with: data) {
+                rows[rows.count - 1]["metadataDecodedBytes"] = data.count
+                rows[rows.count - 1]["dynamicMenuRuleSamples"] = Self.handoffRuleSamples(menu)
+            }
+
+        }
+        let endpoints = ["getDiagnosisResult", "getSafeDrivingPoint", "getSafeDrivingHistory", "getPolicy"]
+        if let carId, let rawToken = authToken.accessToken.split(separator: " ").last {
+            var headers = userHeaders
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            let form: [URLQueryItem] = [
+                .init(name: "brand", value: "K"), .init(name: "token", value: String(rawToken)),
+                .init(name: "vin", value: carId)
+            ]
+            for endpoint in endpoints {
+                await read("nccw_\(endpoint)", "/api/v1/nccw/\(endpoint).do",
+                           method: .POST, headers: headers, form: form)
+            }
+        } else {
+            for endpoint in endpoints {
+                skipped("nccw_\(endpoint)", "Matched carId or user token unavailable")
+            }
+        }
+        return rows
+    }
+
+    private final class HandoffNoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static func handoffIdentifier(_ value: Any?) -> String? {
+        guard let text = (value as? String) ?? (value as? Int).map(String.init),
+              text.range(of: #"^[A-Za-z0-9_.-]{1,80}$"#, options: .regularExpression) != nil,
+              text != ".", text != ".." else { return nil }
+        return text
+    }
+
+    /// The menu file is vendor configuration. Export only rules made of menu keys
+    /// and short option numbers, never the opaque file or vehicle setup values.
+    private static func handoffRuleSamples(_ menu: Any) -> [String] {
+        var samples: [String] = []
+        func visit(_ item: Any, depth: Int) {
+            guard samples.count < 5, depth < 32 else { return }
+            if let items = item as? [Any] {
+                for item in items { visit(item, depth: depth + 1) }
+            } else if let object = item as? [String: Any] {
+                if let dynamic = object["dynamicMenu"] as? [String: Any],
+                   let rule = dynamic["rule"] as? String, !rule.isEmpty, rule.count <= 1024,
+                   rule.range(of: #"^(?:[0-9]{1,4}|[A-Z]{1,4}[0-9]{1,6}|[\s:;,{}\[\]"“”'_-])+$"#,
+                              options: .regularExpression) != nil,
+                   rule.range(of: #"[0-9]{7,}"#, options: .regularExpression) == nil,
+                   !samples.contains(rule) {
+                    samples.append(rule)
+                }
+                for key in object.keys.sorted() {
+                    if let child = object[key] { visit(child, depth: depth + 1) }
+                }
+            }
+        }
+        visit(menu, depth: 0)
+        return samples
+    }
+
+    /// Export schema and selected evidence. Omit arbitrary text, opaque blobs and personal values.
+    private static func handoffEvidence(_ body: [String: Any]) -> [String: Any] {
+        let scalarKeys: Set<String> = [
+            "resultCode", "resultType", "retCode", "resCode", "code", "statusCode", "protocolType",
+            "brand", "localeNm", "category", "metaDataVersion",
+            "vehicleType", "hvacTempType", "heating1", "seatHeaterVentOption", "projectNm", "bodyType",
+            "remoteIGN", "remotePreIGN", "remoteClimate", "remoteTrunk", "bleFunc", "userProfileOption",
+            "ccuCCS2ProtocolSupport", "remoteVentilationMode", "remoteWindow", "windowSafetyOption2",
+            "rearWindowCurtainOption", "autoCare", "modelName", "ccsSvcAuth", "weatherAuth",
+            "realNmAuth", "drivingLicense", "otaAuth", "rvpAuth", "fleetinAuth", "fleetin", "fineAuth", "rfcAuth"
+        ]
+        func sanitize(_ value: Any, key: String = "", depth: Int = 0) -> Any {
+            guard depth < 12 else { return "<omitted>" }
+            if let dictionary = value as? [String: Any] {
+                var safe: [String: Any] = [:]
+                for (key, value) in dictionary {
+                    guard key.range(of: #"^[A-Za-z][A-Za-z0-9_]{0,70}$"#, options: .regularExpression) != nil else { continue }
+                    let normalized = key.lowercased().filter(\.isLetter)
+                    if ["authorization", "cookie", "setcookie", "deviceid", "ccspdeviceid"].contains(normalized) {
+                        safe[key] = "<redacted>"
+                    } else if ["vin", "vehicleid", "carid"].contains(normalized), let s = value as? String {
+                        safe[key] = normalized == "vin"
+                            ? (s.count > 10 ? s.prefix(6) + "**" + s.suffix(4) : "<redacted>")
+                            : (s.count > 6 ? String(s.prefix(6)) + "…" : "<redacted>")
+                    } else if !["token", "password", "pin", "secret", "phone", "address", "email"].contains(where: normalized.contains) {
+                        safe[key] = sanitize(value, key: key, depth: depth + 1)
+                    }
+                }
+                return safe
+            }
+            if let array = value as? [Any] { return array.prefix(12).map { sanitize($0, key: key, depth: depth + 1) } }
+            if scalarKeys.contains(key), let n = value as? NSNumber { return n }
+            if scalarKeys.contains(key), let s = value as? String,
+               s.range(of: #"^[A-Za-z0-9_-]{1,24}$"#, options: .regularExpression) != nil { return s }
+            if key == "webManualUrl", let s = value as? String, var url = URLComponents(string: s),
+               url.scheme == "https", url.host != nil, url.user == nil, url.password == nil {
+                url.query = nil
+                url.fragment = nil
+                return url.string ?? "<omitted>"
+            }
+            if value is NSNull { return NSNull() }
+            return "<omitted>"
+        }
+        return sanitize(body) as? [String: Any] ?? [:]
+    }
+}
+#endif

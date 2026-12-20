@@ -20,6 +20,8 @@ public struct Vehicle: Codable, Identifiable, Equatable, Sendable {
     /// the climate codec needs it; nil means unknown and decodes with
     /// the pre-2020 scale, matching hyundai_kia_connect_api's default.
     public var modelYear: Int?
+    public var bleFunc: String?
+    public var nicknamePlate: String?
 
     public init(vin: String, regId: String, model: String, accountId: UUID,
                 fuelType: FuelType, generation: Int, odometer: Distance,

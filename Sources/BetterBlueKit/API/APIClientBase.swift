@@ -48,13 +48,18 @@ open class APIClientBase {
         headers: [String: String] = [:],
         body: Data? = nil,
         requestType: HTTPRequestType,
-        vin: String? = nil
+        vin: String? = nil,
+        statusTimeout: TimeInterval = 15
     ) async throws -> (Data, HTTPURLResponse) {
         guard let requestUrl = URL(string: url) else {
             throw APIError(message: "Invalid URL: \(url)", apiName: apiName)
         }
 
         var request = URLRequest(url: requestUrl)
+        if requestType == .fetchVehicleStatus {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = statusTimeout
+        }
         request.httpMethod = method.rawValue
         request.httpBody = body
 
@@ -76,7 +81,8 @@ open class APIClientBase {
         headers: [String: String] = [:],
         body: [String: Any]? = nil,
         requestType: HTTPRequestType,
-        vin: String? = nil
+        vin: String? = nil,
+        statusTimeout: TimeInterval = 15
     ) async throws -> (Data, [String: Any], HTTPURLResponse) { // swiftlint:disable:this large_tuple
         let bodyData = body.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
 
@@ -86,7 +92,8 @@ open class APIClientBase {
             headers: headers,
             body: bodyData,
             requestType: requestType,
-            vin: vin
+            vin: vin,
+            statusTimeout: statusTimeout
         )
 
         let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -128,13 +135,27 @@ open class APIClientBase {
         )
 
         do {
-            let (data, response) = try await (session ?? urlSession).data(for: request)
+            let (data, response): (Data, URLResponse)
+            if self is KiaChinaAPIClient, requestType != .login, requestType != .sendMFA, requestType != .verifyMFA {
+                (data, response) = try await KiaVehicleHTTP.shared.data(
+                    for: request, session: session ?? urlSession, isControl: requestType == .sendCommand
+                )
+            } else {
+                (data, response) = try await (session ?? urlSession).data(for: request)
+            }
+            if self is KiaChinaAPIClient {
+                await KiaResponseArchive.shared.record(data, response, request: request, account: accountId)
+            }
             return try handleSuccessfulRequest(
                 data: data, response: response, context: context, validateStatus: validateStatus
             )
         } catch let error as APIError {
             throw error
         } catch {
+            if error is CancellationError {
+                logHTTPRequest(createErrorLogData(context: context, error: "已取消"))
+                throw CancellationError()
+            }
             throw handleNetworkError(error, context: context)
         }
     }
@@ -150,6 +171,9 @@ open class APIClientBase {
             throw APIError(message: "Invalid response type", apiName: apiName)
         }
 
+        if let client = self as? KiaChinaAPIClient, let quota = KiaQuota(httpResponse) {
+            client.latestQuota = quota
+        }
         let responseHeaders = extractResponseHeaders(from: httpResponse)
         let responseBody = String(data: data, encoding: .utf8)
         let apiError = extractAPIError(from: data)
@@ -257,7 +281,7 @@ open class APIClientBase {
             vin: logData.vin
         )
 
-        logSink?(httpLog)
+        (logSink ?? DirectHTTPLog.sink)?(httpLog)
     }
 
     func createErrorLogData(context: RequestContext, error: String) -> HTTPRequestLogData {

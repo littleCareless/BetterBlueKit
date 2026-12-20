@@ -9,10 +9,42 @@
 import Foundation
 
 extension APIClientBase {
+    public static func clearBatteryProtection(accountId: UUID, requestStarted: Date) {
+        let key = "kia.protectedUntil." + accountId.uuidString
+        guard let until = UserDefaults.standard.object(forKey: key) as? Date,
+              until <= requestStarted.addingTimeInterval(30 * 60) else { return }
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    public static func isBatteryProtected(accountId: UUID, now: Date = Date()) -> Bool {
+        let until = UserDefaults.standard.object(forKey: "kia.protectedUntil." + accountId.uuidString) as? Date
+        return (until ?? .distantPast) > now
+    }
+
 
     // MARK: - Error Handling
 
     func validateHTTPResponse(_ httpResponse: HTTPURLResponse, data: Data, responseBody: String?) throws {
+        if self is KiaChinaAPIClient {
+            let status = httpResponse.statusCode
+            if let error = KiaRemoteFeedback.rejection(status: status, data: data, apiName: apiName) {
+                if error.isKiaBatteryProtection {
+                    UserDefaults.standard.set(Date().addingTimeInterval(30 * 60),
+                                              forKey: "kia.protectedUntil." + accountId.uuidString)
+                }
+                NotificationCenter.default.post(name: .kiaCommandRejected, object: error)
+                throw error
+            }
+            // Control endpoints acknowledge transmission by HTTP status alone.
+            // PIN exchange, account settings and reservations have separate envelopes.
+            if let path = httpResponse.url?.path, path.contains("/control/") || path.contains("/sbs-control/") {
+                guard status == 200 || status == 204 else {
+                    throw APIError(message: KiaRemoteFeedback.failure(status), code: status, apiName: apiName)
+                }
+                return
+            }
+        }
+
         // CCSP (the EU/AU/IN "Connected Car Service Platform") reports
         // application-level failures inside the body — `retCode: "F"` plus a
         // numeric `resCode` — and usually pairs them with an unhelpful HTTP
@@ -60,7 +92,7 @@ extension APIClientBase {
         let resMsg = (json["resMsg"] as? String) ?? "Unknown error"
 
         switch resCode {
-        case "7501": // "Key not authorized" / token expired
+        case "7501", "4010": // Key not authorized or authentication expired.
             throw APIError.invalidCredentials(
                 "Authentication expired — please sign in again.", apiName: apiName
             )
@@ -107,7 +139,8 @@ extension APIClientBase {
 
     func handleNetworkError(_ error: Error, context: RequestContext) -> APIError {
         logHTTPRequest(createErrorLogData(context: context, error: error.localizedDescription))
-        return APIError(message: "Network error: \(error.localizedDescription)", apiName: apiName)
+        return APIError(message: "Network error: \(error.localizedDescription)",
+                        code: (error as? URLError)?.errorCode, apiName: apiName)
     }
 
     /// EU CCSP `resCode 4002` recovery: the server invalidates device

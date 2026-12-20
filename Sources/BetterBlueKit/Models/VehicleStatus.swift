@@ -12,6 +12,8 @@ import Foundation
 public struct VehicleStatus: Codable, Hashable, Sendable {
     public let vin: String
     public var lastUpdated: Date = .init(), syncDate: Date?
+    public var reportedOnline: Bool?
+    public var hasClimateReading: Bool?
 
     public struct FuelRange: Codable, Hashable, Sendable {
         public var range: Distance, percentage: Double
@@ -174,6 +176,44 @@ public struct VehicleStatus: Codable, Hashable, Sendable {
     }
 
     public var lockStatus: LockStatus
+    // Cabin switches can be reported even when the temperature is unavailable.
+    public struct CabinStatus: Codable, Hashable, Sendable {
+        public var kiaReadings: [KiaVehicleReading]?
+        public var kiaFaults: [KiaDiagnostic]?
+        public var kiaBattery: KiaAuxiliaryBattery?
+
+        // Older cached reports contain only the display row.
+        public var kiaRawSOC: UInt8? {
+            kiaBattery?.batSoc ?? kiaReadings?.first { $0.id == KiaVehicleReading.socTitle }.flatMap { UInt8($0.value) }
+        }
+        // Keep both readings from the same report. BBVehicle.engineOn can be
+        // retained from an earlier report when the current payload is partial.
+        public var engineOn: Bool?
+        public var airControlOn: Bool?
+        public var setPoint: Temperature?
+
+        public func running(for fuelType: FuelType) -> Bool? {
+            guard fuelType == .gas else { return airControlOn }
+            // The K5 can retain the switch and target after engine shutdown.
+            if engineOn == false || airControlOn == false { return false }
+            guard engineOn == true else { return nil }
+            return airControlOn
+        }
+
+        public func activeSetPoint(for fuelType: FuelType) -> Temperature? {
+            running(for: fuelType) == true ? setPoint : nil
+        }
+
+        public var fuelPercent: Double?
+        public var defrostOn: Bool?
+        public var steeringWheelHeatingOn: Bool?
+        public var mirrorHeating: Bool?
+        public var rearWindowHeating: Bool?
+        public var seatHeatStates: [String: Int]?
+        public var windowsOpen: Bool?
+    }
+    public var cabinStatus: CabinStatus?
+
     public struct ClimateStatus: Codable, Hashable, Sendable {
         public var defrostOn: Bool, airControlOn: Bool
         public var steeringWheelHeatingOn: Bool, temperature: Temperature
@@ -188,8 +228,10 @@ public struct VehicleStatus: Codable, Hashable, Sendable {
     // Additional status fields
     public var battery12V: Int?
     public var doorOpen: DoorStatus?
+    public var windowOpen: WindowStatus?
     public var trunkOpen: Bool?
     public var hoodOpen: Bool?
+    public var sunroofOpen: Bool?
     public var tirePressureWarning: TirePressureWarning?
 
     // additional flags reported by some regions (e.g. Canada)
@@ -225,6 +267,22 @@ public struct VehicleStatus: Codable, Hashable, Sendable {
         }
     }
 
+    public struct WindowStatus: Codable, Hashable, Sendable {
+        public var frontLeft: Bool
+        public var frontRight: Bool
+        public var backLeft: Bool
+        public var backRight: Bool
+
+        public init(frontLeft: Bool, frontRight: Bool, backLeft: Bool, backRight: Bool) {
+            (self.frontLeft, self.frontRight, self.backLeft, self.backRight) =
+                (frontLeft, frontRight, backLeft, backRight)
+        }
+
+        public var anyOpen: Bool {
+            frontLeft || frontRight || backLeft || backRight
+        }
+    }
+
     public struct TirePressureWarning: Codable, Hashable, Sendable {
         public var frontLeft: Bool
         public var frontRight: Bool
@@ -256,7 +314,9 @@ public struct VehicleStatus: Codable, Hashable, Sendable {
                 location: Location, lockStatus: LockStatus, climateStatus: ClimateStatus,
                 odometer: Distance? = nil, syncDate: Date? = nil,
                 battery12V: Int? = nil, doorOpen: DoorStatus? = nil,
+                windowOpen: WindowStatus? = nil,
                 trunkOpen: Bool? = nil, hoodOpen: Bool? = nil,
+                sunroofOpen: Bool? = nil,
                 tirePressureWarning: TirePressureWarning? = nil,
                 engineOn: Bool? = nil, accessoryOn: Bool? = nil,
                 remoteIgnition: Bool? = nil, transmissionCondition: Bool? = nil,
@@ -264,10 +324,10 @@ public struct VehicleStatus: Codable, Hashable, Sendable {
         (self.vin, self.gasRange, self.evStatus, self.location) = (vin, gasRange, evStatus, location)
         (self.lockStatus, self.climateStatus, self.odometer, self.syncDate) =
             (lockStatus, climateStatus, odometer, syncDate)
-        (self.battery12V, self.doorOpen, self.trunkOpen, self.hoodOpen, self.tirePressureWarning,
-         self.engineOn, self.accessoryOn, self.remoteIgnition, self.transmissionCondition,
-         self.sleepMode, self.washerFluidLow) =
-            (battery12V, doorOpen, trunkOpen, hoodOpen, tirePressureWarning,
-             engineOn, accessoryOn, remoteIgnition, transmissionCondition, sleepMode, washerFluidLow)
+        (self.battery12V, self.doorOpen, self.windowOpen, self.trunkOpen, self.hoodOpen, self.sunroofOpen,
+         self.tirePressureWarning, self.engineOn, self.accessoryOn, self.remoteIgnition,
+         self.transmissionCondition, self.sleepMode, self.washerFluidLow) =
+            (battery12V, doorOpen, windowOpen, trunkOpen, hoodOpen, sunroofOpen,
+             tirePressureWarning, engineOn, accessoryOn, remoteIgnition, transmissionCondition, sleepMode, washerFluidLow)
     }
 }

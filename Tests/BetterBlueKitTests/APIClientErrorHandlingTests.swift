@@ -118,7 +118,7 @@ struct APIClientErrorHandlingTests {
         )
 
         #expect(error.errorType == .regionNotSupported)
-        #expect(error.message.contains("Hyundai"))
+        #expect(error.message.contains(Brand.hyundai.displayName))
         // Region.canada.rawValue is "CA"
         #expect(error.message.contains("CA"))
     }
@@ -130,7 +130,7 @@ struct APIClientErrorHandlingTests {
         )
         let message = error.message.lowercased()
 
-        #expect(message.contains("kia"))
+        #expect(message.contains(Brand.kia.displayName.lowercased()))
         #expect(message.contains("au"))
     }
 

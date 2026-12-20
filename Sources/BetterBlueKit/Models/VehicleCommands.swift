@@ -33,6 +33,8 @@ public enum VehicleCommand: Sendable {
 }
 
 public struct ClimateOptions: Codable, Equatable, Sendable {
+    public enum KiaExtreme: String, Codable, Sendable { case low, high }
+    public var kiaExtreme: KiaExtreme?
     public var climate: Bool = true
     public var temperature: Temperature = .init(units: 1, value: "72")
     public var defrost: Bool = false
@@ -127,4 +129,52 @@ func convertSeatSetting(_ value: Int, _ cooling: Bool) -> Int {
         return value + 5
     }
 
+}
+
+/// A scene is one engine command. Creating or selecting one never sends it.
+public enum KiaClimateScene: String, CaseIterable, Sendable {
+    case cool = "急速降温", comfort = "舒适预冷", heat = "急速升温", frost = "冰雪除霜"
+
+    public var symbol: String {
+        switch self {
+        case .cool: "snowflake"
+        case .comfort: "wind"
+        case .heat: "flame.fill"
+        case .frost: "windshield.front.and.heat.waves"
+        }
+    }
+
+    public func options(rearHeating: Bool = false) -> ClimateOptions {
+        var value = ClimateOptions(preferredUnits: .celsius)
+        value.duration = self == .comfort ? 5 : 10
+        switch self {
+        case .cool: value.kiaExtreme = .low
+        case .comfort: break
+        case .heat, .frost: value.kiaExtreme = .high
+        }
+        value.defrost = self == .frost
+        value.rearDefrostEnabled = value.defrost && rearHeating
+        return value
+    }
+}
+
+extension ClimateOptions {
+    public var kiaSceneLevel: KiaEngineReservation.TemperatureLevel {
+        if let kiaExtreme { return kiaExtreme == .low ? .low : .high }
+        let value = temperature.units.convert(temperature.value, to: .celsius).rounded()
+        return .celsius(Int(min(26, max(18, value))))
+    }
+
+    public var kiaSceneSummary: String {
+        guard climate else { return "仅启动发动机 · \(duration) 分钟" }
+        let target = switch kiaExtreme {
+        case .low: "最低温度"
+        case .high: "最高温度"
+        case nil: kiaSceneLevel.displayText
+        }
+        var items = [target, "\(duration) 分钟"]
+        if defrost { items.append("前挡除霜") }
+        if rearDefrostEnabled { items.append("后挡加热") }
+        return items.joined(separator: " · ")
+    }
 }

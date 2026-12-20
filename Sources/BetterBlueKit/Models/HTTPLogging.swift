@@ -10,6 +10,7 @@ import Foundation
 // MARK: - HTTP Logging
 
 public enum HTTPRequestType: String, CaseIterable, Codable, Sendable {
+    case drivingCare, bluetoothKey, userCenter, liveActivity, webNavigation
     case login, fetchVehicles, fetchVehicleStatus, sendCommand
     case sendMFA, verifyMFA
     case fetchEVTripSummary, fetchEVTripInfo
@@ -35,6 +36,11 @@ public enum HTTPRequestType: String, CaseIterable, Codable, Sendable {
 
     public var displayName: String {
         switch self {
+        case .drivingCare: "车辆关怀与驾驶洞察"
+        case .bluetoothKey: "蓝牙钥匙"
+        case .userCenter: "账号与用户设置"
+        case .liveActivity: "实时活动"
+        case .webNavigation: "网页导航"
         case .login: "Login"
         case .fetchVehicles: "Fetch Vehicles"
         case .fetchVehicleStatus: "Fetch Status"

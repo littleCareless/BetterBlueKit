@@ -56,6 +56,18 @@ public struct APIError: LocalizedError, Codable {
     // "The operation couldn't be completed. (BetterBlueKit.APIError error 1.)"
     // which are useless to users and to support.
     public var errorDescription: String? { message }
+    public static var missingChinaPIN: APIError {
+        APIError(message: "这台手机尚未设置远程控制 PIN", errorType: .invalidPin,
+                 userInfo: ["reason": "missingChinaPIN"])
+    }
+
+    public var requiresChinaPINSetup: Bool {
+        errorType == .invalidPin && userInfo?["reason"] == "missingChinaPIN"
+    }
+
+    public var isKiaBatteryProtection: Bool {
+        code == 400 && userInfo?["resCode"] == "4007"
+    }
     public var failureReason: String? { errorType.displayLabel }
 
     public init(

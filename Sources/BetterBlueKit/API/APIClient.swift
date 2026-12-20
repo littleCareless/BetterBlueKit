@@ -77,6 +77,11 @@ public struct APIClientConfiguration {
 
 // MARK: - API Client Protocol
 
+public enum VehicleCommandOutcome: Sendable, Equatable {
+    case accepted
+    case confirmed
+}
+
 /// Protocol for communicating with Kia/Hyundai API
 @MainActor
 public protocol APIClientProtocol {
@@ -85,12 +90,12 @@ public protocol APIClientProtocol {
     /// Fetch the latest status for a vehicle.
     /// - Parameter cached: When true, return the server-cached snapshot (cheap, instant).
     ///   When false, request a real-time poll from the vehicle (slow, wakes the modem,
-    ///   may be rate-limited). Manual user-initiated refreshes and post-command
-    ///   verification should pass `false`; widget timelines and background refreshes
-    ///   should pass `true`. Brands that don't expose a real-time endpoint may treat
+    ///   may be rate-limited). Use `false` only for an explicit, supported live query.
+    ///   Brands that don't expose a real-time endpoint may treat
     ///   both modes identically.
     func fetchVehicleStatus(for vehicle: Vehicle, authToken: AuthToken, cached: Bool) async throws -> VehicleStatus
     func sendCommand(for vehicle: Vehicle, command: VehicleCommand, authToken: AuthToken) async throws
+    func sendCommandWithOutcome(for vehicle: Vehicle, command: VehicleCommand, authToken: AuthToken) async throws -> VehicleCommandOutcome
 
     /// Optional: Fetch EV trip summary for a vehicle (not all brands/APIs support this)
     func fetchEVTripSummary(for vehicle: Vehicle, authToken: AuthToken) async throws -> [EVTripSummary]?
@@ -198,6 +203,11 @@ public enum OptionalAPIFeature: String, Codable, Sendable, CaseIterable {
 // MARK: - Default Implementations
 
 extension APIClientProtocol {
+    public func sendCommandWithOutcome(for vehicle: Vehicle, command: VehicleCommand, authToken: AuthToken) async throws -> VehicleCommandOutcome {
+        try await sendCommand(for: vehicle, command: command, authToken: authToken)
+        return .accepted
+    }
+
     public func fetchEVTripSummary(for vehicle: Vehicle, authToken: AuthToken) async throws -> [EVTripSummary]? {
         nil
     }

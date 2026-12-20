@@ -265,7 +265,7 @@ struct AdvancedErrorHandlingTests {
         )
 
         #expect(error.errorType == .regionNotSupported)
-        #expect(error.message.lowercased().contains("hyundai"))
+        #expect(error.message.lowercased().contains(Brand.hyundai.displayName.lowercased()))
         #expect(error.message.lowercased().contains("ca") || error.message.lowercased().contains("canada"))
     }
 

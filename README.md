@@ -1,145 +1,37 @@
-# BetterBlueKit
+# BetterBlueKit · 驰弦中国区分支
 
-A Swift package for interacting with Hyundai BlueLink and Kia Connect services. This package provides a modern, type-safe interface for controlling your Hyundai or Kia vehicle using Swift's async/await pattern.
+本仓库是 **Mark Schmidt** 与社区贡献者的 [BetterBlueKit](https://github.com/schmidtwmark/BetterBlueKit) 的二次开发版本，为[驰弦 K5Garage](https://github.com/littleCareless/BetterBlue) 提供车辆模型和服务接口。客户端源自 [BetterBlue](https://github.com/schmidtwmark/BetterBlue)。感谢原作者和贡献者以 MIT 许可分享这两个项目。
 
-This is used by the [BetterBlue app](https://github.com/schmidtwmark/BetterBlue)
+当前主要适配中国区 Kia Connect 与燃油版起亚 K5 凯酷（DL3C）。其他地区客户端与通用车型数据结构仍保留在包内，各地区服务能力和验证范围不同。
 
-## Requirements
+## 从哪里开始
 
-- iOS 15.0+ / macOS 12.0+
-- Swift 5.5+
-- Xcode 13.0+
+| 目录 | 内容 |
+| --- | --- |
+| [KiaChina](Sources/BetterBlueKit/API/KiaChina) | 中国区登录会话、车辆能力、车况、远程控制、预约、服务和用户中心 |
+| [Models](Sources/BetterBlueKit/Models) | 车辆档案、行程、座舱、12V 电池、诊断、时间显示与响应解析 |
+| [Tests](Tests/BetterBlueKitTests) | 字段解析、错误处理、脱敏及请求行为测试 |
+| [BBCLI](Sources/BBCLI) | 上游命令行工具，真实账号操作可能访问在线服务 |
 
-## Installation
+## 构建和测试
 
-### Swift Package Manager
+Swift Package Manager 工具版本为 6.2，最低平台版本为 iOS 17、watchOS 11 和 macOS 14。客户端工程的系统要求另见[主仓库](https://github.com/littleCareless/BetterBlue#开始构建)。
 
-Add the following to your `Package.swift` file:
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/schmidtwmark/BetterBlueKit.git", from: "1.0.0")
-]
+```sh
+git clone https://github.com/littleCareless/BetterBlueKit.git
+cd BetterBlueKit
+swift build --target BetterBlueKit
+swift test --filter ChinaDisplayTimeTests
 ```
 
-Or add it directly in Xcode:
-1. Go to File > Add Packages...
-2. Enter the repository URL
-3. Select the version you want to use
-4. Click Add Package
+开发驰弦时，请在主仓库执行 `git submodule update --init --recursive`，使用其固定的子模块版本。单独集成时可在 Xcode 添加本仓库 URL，选择产品 `BetterBlueKit`，并固定经过验证的提交。
 
-## Usage
+## 使用边界
 
-```swift
-import BetterBlueKit
+本项目由社区独立维护，与厂商无隶属关系。仅访问自己获授权的车辆和账号。服务受理不保证车辆已执行指令，频繁刷新可能消耗 12V 电池。不要把账号、PIN、VIN、位置、令牌或原始响应上传到公开仓库。
 
-// Create a configuration
-let config = APIClientConfiguration(
-    region: .usa,
-    brand: .hyundai,
-    username: "your.email@example.com",
-    password: "your-password",
-    pin: "1234",
-    accountId: UUID() // Your account identifier
-)
+## 致谢与许可
 
-// Initialize the appropriate API client for your region and brand
-// For Hyundai USA:
-let endpointProvider = HyundaiAPIEndpointProviderUSA(configuration: config)
-let client = HyundaiAPIClientUSA(configuration: config, endpointProvider: endpointProvider)
+感谢 [Hyundai-Kia-Connect](https://github.com/Hyundai-Kia-Connect/hyundai_kia_connect_api)、[BlueLinky](https://github.com/Hacksore/bluelinky)、[kia_uvo](https://github.com/Hyundai-Kia-Connect/kia_uvo)、[Homey Hyundai/Kia](https://github.com/gruijter/com.gruijter.hyundai_kia) 和 [egmp-bluelink-scriptable](https://github.com/andyfase/egmp-bluelink-scriptable) 的维护者。更多来源及版本见[完整致谢](https://github.com/littleCareless/BetterBlue/blob/main/ACKNOWLEDGMENTS.md)。
 
-// For Kia USA:
-// let endpointProvider = KiaAPIEndpointProviderUSA(configuration: config)
-// let client = KiaAPIClientUSA(configuration: config, endpointProvider: endpointProvider)
-
-// Use async/await to interact with your vehicle
-Task {
-    do {
-        // Authenticate and get token
-        let authToken = try await client.login()
-
-        // Fetch your vehicles
-        let vehicles = try await client.fetchVehicles(authToken: authToken)
-        guard let vehicle = vehicles.first else {
-            print("No vehicles found")
-            return
-        }
-
-        // Get vehicle status
-        let status = try await client.fetchVehicleStatus(
-            for: vehicle,
-            authToken: authToken
-        )
-        print("Battery: \(status.evStatus?.evRange.percentage ?? 0)%")
-        print("Range: \(status.evStatus?.evRange.range.length ?? 0) miles")
-
-        // Send commands to your vehicle
-        let lockCommand = VehicleCommand.lock
-        try await client.sendCommand(
-            for: vehicle,
-            command: lockCommand,
-            authToken: authToken
-        )
-        print("Vehicle locked successfully")
-
-        // Start climate with custom options
-        let climateOptions = ClimateOptions(
-            climate: true,
-            temperature: Temperature(value: 72, units: .fahrenheit),
-            defrost: false,
-            heating: false,
-            duration: 10,
-            frontLeftSeat: .off,
-            frontRightSeat: .off,
-            rearLeftSeat: .off,
-            rearRightSeat: .off
-        )
-        let climateCommand = VehicleCommand.startClimate(climateOptions)
-        try await client.sendCommand(
-            for: vehicle,
-            command: climateCommand,
-            authToken: authToken
-        )
-        print("Climate control started")
-
-    } catch {
-        print("Error: \(error)")
-    }
-}
-```
-
-## Features
-
-- Modern async/await API
-- Type-safe configuration and models
-- Support for Hyundai BlueLink, Kia Connect, and Genesis Connect (Canada)
-- Support for both electric and gas vehicles
-- Plug-in hybrid vehicle support (PHEV)
-- Comprehensive HTTP request/response logging
-- Detailed error handling with user-friendly messages
-- Vehicle control commands:
-  - Lock/Unlock doors
-  - Start/Stop climate control with custom settings
-  - Start/Stop charging (for electric vehicles)
-  - Individual seat heating controls
-  - Defrost and steering wheel heating
-- Vehicle status monitoring:
-  - Battery level and EV range
-  - Fuel level and gas range
-  - Location tracking
-  - Climate status
-  - Lock status
-  - Charging status
-- Multiple regions supported (US, Canada, Europe, Australia, China, India)
-- Fake API client for testing and development
-
-## Important Notes
-
-- Connecting to your vehicle requires an active Hyundai BlueLink, Kia Connect, or Genesis Connect subscription.
-- This is an unofficial package and is not affiliated with Hyundai, Kia, or Genesis
-- Using this package may affect your vehicle's 12V battery if used too frequently
-- Make sure you have read and understood the terms of use of your Kia or Hyundai account before using this package
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details. 
+代码沿用 [MIT License](LICENSE)，保留原作者版权声明。第三方项目分别遵循各自许可。

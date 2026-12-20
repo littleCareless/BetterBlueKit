@@ -218,7 +218,7 @@ public enum SensitiveDataRedactor {
     public static func redactHeaders(_ headers: [String: String]) -> [String: String] {
         // Keys that should always be fully redacted (case-insensitive match)
         let sensitiveKeys: Set<String> = [
-            "cookie", "set-cookie", "__cf_bm", "transactionid",
+            "cookie", "set-cookie", "__cf_bm", "transactionid", "sid",
             "password", "pin", "bluelinkservicepin",
             "clientsecret", "client_secret", "secretkey",
             // The EU CCI signin answers with a 302 whose Location query

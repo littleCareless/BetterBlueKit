@@ -20,6 +20,8 @@ public enum ChinaCredentialKey: String, CaseIterable, Sendable {
     /// 登录时用于 OAuth state 的稳定设备 UUID
     case deviceUuid = "deviceUuid"
 
+    case renewalSession
+
     var legacyUserDefaultsKey: String { "kia.china.\(rawValue)" }
     var keychainAccount: String { "kia.china.\(rawValue)" }
 }
@@ -78,6 +80,13 @@ public struct ChinaCredentialStore: Sendable {
         let status = SecItemDelete(query as CFDictionary)
         UserDefaults.standard.removeObject(forKey: key.legacyUserDefaultsKey)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    /// 清除所有中国区 Keychain 凭证（退出登录时调用）
+    public func clearAll() {
+        for key in ChinaCredentialKey.allCases {
+            _ = delete(key)
+        }
     }
 
     // MARK: - Private

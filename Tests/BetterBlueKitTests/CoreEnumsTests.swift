@@ -16,10 +16,10 @@ struct CoreEnumsTests {
 
     @Test("Brand display names are correct")
     func testBrandDisplayNames() {
-        #expect(Brand.hyundai.displayName == "Hyundai")
-        #expect(Brand.kia.displayName == "Kia")
-        #expect(Brand.genesis.displayName == "Genesis")
-        #expect(Brand.fake.displayName == "Fake (Testing)")
+        #expect(Brand.hyundai.displayName == "现代")
+        #expect(Brand.kia.displayName == "起亚")
+        #expect(Brand.genesis.displayName == "捷尼赛思")
+        #expect(Brand.fake.displayName == "模拟（测试）")
     }
 
     @Test("Brand availableBrands returns all brands in DEBUG")
