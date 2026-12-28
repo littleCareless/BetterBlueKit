@@ -5,7 +5,28 @@
 //  中国区行程明细、月/日行程汇总与 MQTT 油耗模型
 //
 
+import CoreFoundation
 import Foundation
+
+// These public Codable models also back existing offline records. Keep their
+// non-optional shape. Negative readings are unavailable in the trip UI and
+// comparison charts, while zero is a valid reported duration or distance.
+private func tripNumber(_ value: Any?) -> Double {
+    let result: Double?
+    if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+        result = n.doubleValue
+    } else if let text = value as? String {
+        result = Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    } else {
+        result = nil
+    }
+    guard let result, result.isFinite, result >= 0 else { return -1 }
+    return result
+}
+
+private func tripInteger(_ value: Any?) -> Int {
+    Int(exactly: tripNumber(value)) ?? -1
+}
 
 // MARK: - 逐日行程明细 (POST /api/v1/spa/vehicles/{id}/tripinfo/detail)
 
@@ -81,17 +102,17 @@ public struct ChinaTripDetail: Codable, Sendable, Equatable, Identifiable {
     }
 
     public init(dictionary: [String: Any]) {
-        self.dayTripCnt = Self.parseInt(dictionary["dayTripCnt"])
+        self.dayTripCnt = tripInteger(dictionary["dayTripCnt"])
         self.tripDay = (dictionary["tripDay"] as? String) ?? ""
-        self.tripDist = Self.parseDouble(dictionary["tripDist"])
-        self.tripDrvTime = Self.parseInt(dictionary["tripDrvTime"])
-        self.tripIdleTime = Self.parseInt(dictionary["tripIdleTime"])
-        self.tripAvgSpeed = Self.parseDouble(dictionary["tripAvgSpeed"])
-        self.tripMaxSpeed = Self.parseDouble(dictionary["tripMaxSpeed"])
-        self.tripHardBreakingTime = Self.parseDouble(dictionary["tripHardBreakingTime"])
+        self.tripDist = tripNumber(dictionary["tripDist"])
+        self.tripDrvTime = tripInteger(dictionary["tripDrvTime"])
+        self.tripIdleTime = tripInteger(dictionary["tripIdleTime"])
+        self.tripAvgSpeed = tripNumber(dictionary["tripAvgSpeed"])
+        self.tripMaxSpeed = tripNumber(dictionary["tripMaxSpeed"])
+        self.tripHardBreakingTime = tripNumber(dictionary["tripHardBreakingTime"])
         let rapid = dictionary["tripRapidAccelationTime"] ?? dictionary["tripRapidAccelerationTime"]
-        self.tripRapidAccelationTime = Self.parseDouble(rapid)
-        self.tripExcessiveSpeedTime = Self.parseDouble(dictionary["tripExcessiveSpeedTime"])
+        self.tripRapidAccelationTime = tripNumber(rapid)
+        self.tripExcessiveSpeedTime = tripNumber(dictionary["tripExcessiveSpeedTime"])
     }
 
     public static func parseList(from response: [String: Any]) -> [ChinaTripDetail] {
@@ -100,20 +121,6 @@ public struct ChinaTripDetail: Codable, Sendable, Equatable, Identifiable {
             return []
         }
         return list.map(ChinaTripDetail.init(dictionary:))
-    }
-
-    private static func parseInt(_ value: Any?) -> Int {
-        if let v = value as? Int { return v }
-        if let v = value as? NSNumber { return v.intValue }
-        if let s = value as? String, let v = Int(s) { return v }
-        return 0
-    }
-
-    private static func parseDouble(_ value: Any?) -> Double {
-        if let v = value as? Double { return v }
-        if let v = value as? NSNumber { return v.doubleValue }
-        if let s = value as? String, let v = Double(s) { return v }
-        return 0
     }
 }
 
@@ -227,9 +234,9 @@ public struct ChinaTripSummary: Codable, Sendable, Equatable {
         tripDayList.isEmpty
             && dayTripList.isEmpty
             && lastestTripList.isEmpty
-            && monthTripDayCnt == 0
+            && monthTripDayCnt <= 0
             && tripDist <= 0
-            && tripDrvTime == 0
+            && tripDrvTime <= 0
     }
 
     public init(
@@ -272,7 +279,7 @@ public struct ChinaTripSummary: Codable, Sendable, Equatable {
 
         let monthDays: [ChinaTripMonthDay] = ((payload["tripDayList"] as? [[String: Any]]) ?? []).compactMap { item in
             guard let day = item["tripDayInMonth"] as? String, !day.isEmpty else { return nil }
-            return ChinaTripMonthDay(tripDayInMonth: day, tripCntDay: parseInt(item["tripCntDay"]))
+            return ChinaTripMonthDay(tripDayInMonth: day, tripCntDay: tripInteger(item["tripCntDay"]))
         }
 
         let dayRecords: [ChinaTripDayRecord] = ((payload["dayTripList"] as? [[String: Any]]) ?? []).map { dayDict in
@@ -280,12 +287,12 @@ public struct ChinaTripSummary: Codable, Sendable, Equatable {
             let trips = ((dayDict["tripList"] as? [[String: Any]]) ?? []).map { parseTripItem($0, fallbackDay: dayStr) }
             return ChinaTripDayRecord(
                 tripDay: dayStr,
-                dayTripCnt: parseInt(dayDict["dayTripCnt"]),
-                tripDist: parseDouble(dayDict["tripDist"]),
-                tripDrvTime: parseInt(dayDict["tripDrvTime"]),
-                tripIdleTime: parseInt(dayDict["tripIdleTime"]),
-                tripAvgSpeed: parseDouble(dayDict["tripAvgSpeed"]),
-                tripMaxSpeed: parseDouble(dayDict["tripMaxSpeed"]),
+                dayTripCnt: tripInteger(dayDict["dayTripCnt"]),
+                tripDist: tripNumber(dayDict["tripDist"]),
+                tripDrvTime: tripInteger(dayDict["tripDrvTime"]),
+                tripIdleTime: tripInteger(dayDict["tripIdleTime"]),
+                tripAvgSpeed: tripNumber(dayDict["tripAvgSpeed"]),
+                tripMaxSpeed: tripNumber(dayDict["tripMaxSpeed"]),
                 tripList: trips
             )
         }
@@ -295,13 +302,13 @@ public struct ChinaTripSummary: Codable, Sendable, Equatable {
         }
 
         let summary = ChinaTripSummary(
-            tripPeriodType: parseInt(payload["tripPeriodType"]),
-            monthTripDayCnt: parseInt(payload["monthTripDayCnt"]),
-            tripDist: parseDouble(payload["tripDist"]),
-            tripDrvTime: parseInt(payload["tripDrvTime"]),
-            tripIdleTime: parseInt(payload["tripIdleTime"]),
-            tripAvgSpeed: parseDouble(payload["tripAvgSpeed"]),
-            tripMaxSpeed: parseDouble(payload["tripMaxSpeed"]),
+            tripPeriodType: tripInteger(payload["tripPeriodType"]),
+            monthTripDayCnt: tripInteger(payload["monthTripDayCnt"]),
+            tripDist: tripNumber(payload["tripDist"]),
+            tripDrvTime: tripInteger(payload["tripDrvTime"]),
+            tripIdleTime: tripInteger(payload["tripIdleTime"]),
+            tripAvgSpeed: tripNumber(payload["tripAvgSpeed"]),
+            tripMaxSpeed: tripNumber(payload["tripMaxSpeed"]),
             tripDayList: monthDays,
             dayTripList: dayRecords,
             lastestTripList: latestTrips
@@ -327,26 +334,12 @@ public struct ChinaTripSummary: Codable, Sendable, Equatable {
             tripTime: dict["tripTime"] as? String,
             tripStartTime: dict["tripStartTime"] as? String,
             tripEndTime: dict["tripEndTime"] as? String,
-            tripDist: parseDouble(dict["tripDist"]),
-            tripDrvTime: parseInt(dict["tripDrvTime"]),
-            tripIdleTime: parseInt(dict["tripIdleTime"]),
-            tripAvgSpeed: parseDouble(dict["tripAvgSpeed"]),
-            tripMaxSpeed: parseDouble(dict["tripMaxSpeed"])
+            tripDist: tripNumber(dict["tripDist"]),
+            tripDrvTime: tripInteger(dict["tripDrvTime"]),
+            tripIdleTime: tripInteger(dict["tripIdleTime"]),
+            tripAvgSpeed: tripNumber(dict["tripAvgSpeed"]),
+            tripMaxSpeed: tripNumber(dict["tripMaxSpeed"])
         )
-    }
-
-    private static func parseInt(_ value: Any?) -> Int {
-        if let v = value as? Int { return v }
-        if let v = value as? NSNumber { return v.intValue }
-        if let s = value as? String, let v = Int(s) { return v }
-        return 0
-    }
-
-    private static func parseDouble(_ value: Any?) -> Double {
-        if let v = value as? Double { return v }
-        if let v = value as? NSNumber { return v.doubleValue }
-        if let s = value as? String, let v = Double(s) { return v }
-        return 0
     }
 }
 

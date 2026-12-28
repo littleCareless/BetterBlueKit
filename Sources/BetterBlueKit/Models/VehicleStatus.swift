@@ -181,6 +181,8 @@ public struct VehicleStatus: Codable, Hashable, Sendable {
         public var kiaReadings: [KiaVehicleReading]?
         public var kiaFaults: [KiaDiagnostic]?
         public var kiaBattery: KiaAuxiliaryBattery?
+        /// One China report, including any unknown positions. Older caches have no snapshot.
+        public var kiaBody: KiaBodyStatus?
 
         // Older cached reports contain only the display row.
         public var kiaRawSOC: UInt8? {
@@ -210,6 +212,7 @@ public struct VehicleStatus: Codable, Hashable, Sendable {
         public var mirrorHeating: Bool?
         public var rearWindowHeating: Bool?
         public var seatHeatStates: [String: Int]?
+        public var doorsOpen: Bool? { kiaBody?.doors.anyOpen }
         public var windowsOpen: Bool?
     }
     public var cabinStatus: CabinStatus?

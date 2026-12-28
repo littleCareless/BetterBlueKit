@@ -5,9 +5,8 @@ import Foundation
 /// A record is persisted *before* the command is sent, so killing the
 /// Watch app mid-flight cannot turn into a duplicate command on the
 /// next launch: the pending record blocks new commands until its
-/// original receipt has been checked. Only the action name, vehicle
-/// display name, VIN suffix, timestamps and the server receipt id are
-/// stored — never a full VIN, location, token or PIN.
+/// original receipt has been checked. Ownership uses local UUIDs only.
+/// Never store a full VIN, login, location, token or PIN.
 ///
 /// Design reference: q10283245/zhilian-car-control (MIT) Watch command
 /// journal semantics, reimplemented with this package's own types.
@@ -31,6 +30,9 @@ public struct WatchCommandRecord: Codable, Equatable, Identifiable, Sendable {
     }
 
     public let id: UUID
+    /// Absent on records created before the Watch tracked ownership.
+    public let accountId: UUID?
+    public let vehicleId: UUID?
     public let action: String
     public let vehicleName: String
     /// Last characters of the VIN only, for the confirmation screen.
@@ -45,17 +47,23 @@ public struct WatchCommandRecord: Codable, Equatable, Identifiable, Sendable {
         action: String,
         vehicleName: String,
         vinSuffix: String,
+        accountId: UUID? = nil,
+        vehicleId: UUID? = nil,
         createdAt: Date = Date(),
         receiptId: String? = nil,
         state: State = .pending,
         finishedAt: Date? = nil
     ) {
         self.id = id
+        self.accountId = accountId
+        self.vehicleId = vehicleId
         self.action = action
-        self.vehicleName = vehicleName
-        // Defensive truncation: callers must not persist a full VIN
-        // even if they pass one by mistake.
-        self.vinSuffix = String(vinSuffix.suffix(6))
+        let suffix = String(vinSuffix.suffix(6))
+        self.vinSuffix = suffix
+        // A custom display name can itself contain the VIN.
+        self.vehicleName = vinSuffix.count > 6
+            ? vehicleName.replacingOccurrences(of: vinSuffix, with: "…" + suffix, options: .caseInsensitive)
+            : vehicleName
         self.createdAt = createdAt
         self.receiptId = receiptId
         self.state = state
@@ -63,6 +71,27 @@ public struct WatchCommandRecord: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isPending: Bool { !state.isTerminal }
+
+    public var hasOwner: Bool { accountId != nil && vehicleId != nil }
+
+    public func belongsTo(accountId: UUID, vehicleId: UUID) -> Bool {
+        self.accountId == accountId && self.vehicleId == vehicleId
+    }
+
+    /// A matching name or VIN suffix is never sufficient to authorize a read.
+    public func receiptForQuery(accountId: UUID, vehicleId: UUID, canUseChinaServices: Bool) -> String? {
+        guard canUseChinaServices, isPending, belongsTo(accountId: accountId, vehicleId: vehicleId),
+              let receipt = receiptId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !receipt.isEmpty else { return nil }
+        return receipt
+    }
+
+    /// Legacy records may be dismissed explicitly after checking the car.
+    /// Respect any ownership information that is present, even a partial pair.
+    public func canClear(accountId: UUID, vehicleId: UUID) -> Bool {
+        isPending && (self.accountId == nil || self.accountId == accountId)
+            && (self.vehicleId == nil || self.vehicleId == vehicleId)
+    }
 }
 
 public enum WatchCommandJournalError: LocalizedError, Equatable {
@@ -158,6 +187,20 @@ public final class WatchCommandJournalStore: @unchecked Sendable {
         var records = try loadLocked()
         records.removeAll { $0.id == id }
         try saveLocked(records)
+    }
+
+    /// A confirmation dialog can outlive the displayed record or its receipt.
+    /// Compare the exact snapshot and remove it under the same lock.
+    public func clearPending(_ expected: WatchCommandRecord, accountId: UUID, vehicleId: UUID) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var records = try loadLocked()
+        guard expected.canClear(accountId: accountId, vehicleId: vehicleId),
+              let index = records.firstIndex(where: \.isPending),
+              records[index] == expected else { return false }
+        records.remove(at: index)
+        try saveLocked(records)
+        return true
     }
 
     /// Drop terminal records older than `retention`. Pending records

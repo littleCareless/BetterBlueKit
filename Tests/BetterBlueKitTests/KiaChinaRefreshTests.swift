@@ -57,6 +57,53 @@ struct KiaChinaRefreshTests {
         #expect(assess([:]) == .unrelated)
     }
 
+    @Test("Scheduled execution has a new ID and local Beijing timestamp")
+    func scheduledExecution() throws {
+        let date = try #require(ISO8601DateFormatter().date(from: "2026-12-21T08:00:00Z"))
+        var receipt = KiaReservationReceipt(scheduled: date, minutes: 10, submission: "schedule")
+        let row = ["vehicleId":"car", "recordId":"execution", "action":"uvo://control/engine/start",
+                   "createdAt":"2026-12-21 16:00:00.931", "result":"success", "record":"[成功]远程启动（空调）成功"]
+        let reason = "[失败]远程启动(空调)失败，请检查车辆状态（档位P档且引擎熄火，后备箱及引擎盖关闭，部分车型需车门上锁，电车确保电量充足）"
+        var manual = row
+        manual["recordId"] = "manual"
+        manual["createdAt"] = "2026-12-21 16:01:05.471"
+        manual["result"] = "fail"
+        manual["record"] = reason
+        func match(_ rows: [[String:String]]) -> KiaReservationReceipt.Report {
+            KiaReservationReceipt.report(rows, vehicle: "car", receipt: receipt, now: date.addingTimeInterval(90))
+        }
+        #expect(match([manual]).evidence != .success)
+        #expect(match([row, row]).evidence == .ambiguous)
+        #expect(match([row.filter { $0.key != "result" }]).evidence == .ambiguous)
+        #expect(match([row.filter { $0.key != "vehicleId" }]).evidence == .unrelated)
+        #expect(match([row.filter { $0.key != "action" }]).evidence == .unrelated)
+        let success = match([manual, row])
+        #expect(success.inferred && success.evidence == .success)
+        var copy = receipt
+        copy.apply(success)
+        #expect(copy.summary?.contains("10 分钟") == true)
+        #expect(copy.nextCheck(now: date) == nil)
+        manual["createdAt"] = row["createdAt"]
+        #expect(match([manual, row]).evidence == .ambiguous)
+        copy = receipt
+        copy.apply(match([manual]))
+        #expect(copy.summary?.contains(reason) == true)
+        receipt.manualStartNearby = true
+        #expect(match([row]).evidence == .ambiguous)
+    }
+
+    @Test("Only the matching command supplies its complete failure text")
+    func commandFailureDetail() async throws {
+        let client = makeClient()
+        let path = "/api/v1/spa/notifications/fixture-registration/records"
+        let reason = "[失败]远程启动(空调)失败，请检查车辆状态（档位P档且引擎熄火，后备箱及引擎盖关闭，部分车型需车门上锁，电车确保电量充足）"
+        FixtureURLProtocol.reset([path: (200, #"{"retCode":"S","resCode":"0000","resMsg":[{"recordId":"other","result":"success"},{"recordId":"manual","result":"fail","record":"\#(reason)"}]}"#)])
+        let report = try await client.pollActionReport(msgId: "manual", vehicle: vehicle, authToken: token)
+        #expect(report.status == .fail)
+        #expect(report.record == reason)
+        #expect(FixtureURLProtocol.requests.map { $0.url?.path } == [path])
+    }
+
     @Test("One engine POST yields the exact ID for one result GET without a vehicle read")
     func startReceipt() async throws {
         let client = makeClient()
@@ -763,6 +810,156 @@ struct KiaChinaRefreshTests {
         #expect(!APIError(message: "PIN 错误", code: 403, errorType: .invalidPin).requiresChinaPINSetup)
     }
 
+    @Test("Control grants follow the account, login and PIN across client instances")
+    func controlGrantOwnership() async throws {
+        let first = makeClient()
+        let peer = makeClient(accountId: first.accountId, deviceId: "other-registration")
+        let other = makeClient()
+        let changed = makeClient(pin: "1111", accountId: first.accountId)
+        let next = AuthToken(accessToken: "fixture-next", refreshToken: "", expiresAt: .distantFuture)
+        defer {
+            KiaChinaAPIClient.invalidateControlToken(accountId: first.accountId)
+            KiaChinaAPIClient.invalidateControlToken(accountId: other.accountId)
+        }
+        var count = 0
+        func read(_ client: KiaChinaAPIClient, _ session: AuthToken) async throws -> String {
+            try await client.authorizedControlToken(authToken: session) {
+                count += 1
+                return try .init(["controlToken": "grant-\(count)"], status: 200)
+            }
+        }
+        #expect(try await read(first, token) == "Bearer grant-1")
+        #expect(try await read(peer, token) == "Bearer grant-1")
+        #expect(try await read(other, token) == "Bearer grant-2")
+        #expect(try await read(first, token) == "Bearer grant-1")
+        #expect(try await read(first, next) == "Bearer grant-3")
+        first.invalidateControlToken(authToken: token)
+        #expect(try await read(peer, next) == "Bearer grant-3")
+        #expect(try await read(changed, next) == "Bearer grant-4")
+        peer.invalidateControlToken(authToken: next)
+        #expect(try await read(changed, next) == "Bearer grant-4")
+        changed.invalidateControlToken(authToken: next)
+        #expect(try await read(changed, next) == "Bearer grant-5")
+        KiaChinaAPIClient.invalidateControlToken(accountId: first.accountId)
+        #expect(try await read(changed, next) == "Bearer grant-6")
+        #expect(try await read(other, token) == "Bearer grant-2")
+        #expect(count == 6)
+    }
+
+    @Test("Control grants expire early and rejected payloads never leak or enter the cache")
+    func controlGrantValidation() async throws {
+        let client = makeClient()
+        defer { KiaChinaAPIClient.invalidateControlToken(accountId: client.accountId) }
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        for (ttl, expected) in [(600.0, 570.0), (600_000, 570), (45, 30)] {
+            let grant = try KiaChinaAPIClient.ControlGrant(
+                ["resMsg": ["controlToken": "Bearer fixture", "expiresTime": ttl]], status: 200, now: now)
+            #expect(grant.token == "Bearer fixture")
+            #expect(grant.expiry == now.addingTimeInterval(expected))
+        }
+        let rejected: [[String: Any]] = [
+            ["message": "private-fixture"], ["controlToken": "Bearer "],
+            ["retCode": "F", "controlToken": "private-fixture"],
+            ["resCode": "4010", "resMsg": ["controlToken": "private-fixture"]]
+        ]
+        for response in rejected {
+            do {
+                _ = try await client.authorizedControlToken(authToken: token, now: now) {
+                    try .init(response, status: 200, now: now)
+                }
+                Issue.record("A rejected grant was accepted")
+            } catch let error as APIError {
+                #expect(!error.message.contains("private-fixture"))
+            }
+        }
+        var calls = 0
+        for offset in [0.0, 569, 570] {
+            let time = now.addingTimeInterval(offset)
+            _ = try await client.authorizedControlToken(authToken: token, now: time) {
+                calls += 1
+                return try .init(["controlToken": "fixture"], status: 200, now: time)
+            }
+            #expect(calls == (offset < 570 ? 1 : 2))
+        }
+    }
+
+    @Test("Only matching waiters share an exchange and cancelling the first leaves its peer running")
+    func controlGrantWaiters() async throws {
+        let first = makeClient()
+        let peer = makeClient(accountId: first.accountId)
+        let other = makeClient()
+        defer {
+            KiaChinaAPIClient.invalidateControlToken(accountId: first.accountId)
+            KiaChinaAPIClient.invalidateControlToken(accountId: other.accountId)
+        }
+        let started = ControlGate(), joined = ControlGate(), release = ControlGate()
+        let original = Task {
+            try await first.authorizedControlToken(authToken: token) {
+                started.open()
+                await release.wait()
+                try Task.checkCancellation()
+                return try .init(["controlToken": "shared"], status: 200)
+            }
+        }
+        await started.wait()
+        let follower = Task {
+            joined.open()
+            return try await peer.authorizedControlToken(authToken: token) {
+                Issue.record("Unexpected duplicate exchange")
+                return try .init(["controlToken": "duplicate"], status: 200)
+            }
+        }
+        await joined.wait()
+        let independent = try await other.authorizedControlToken(authToken: token) {
+            try .init(["controlToken": "independent"], status: 200)
+        }
+        #expect(independent == "Bearer independent")
+        original.cancel()
+        await #expect(throws: CancellationError.self) { try await original.value }
+        release.open()
+        #expect(try await follower.value == "Bearer shared")
+    }
+
+    @Test("Late success or failure after invalidation cannot replace or clear a new grant")
+    func controlGrantInvalidation() async throws {
+        enum Change: CaseIterable { case logout, pin, login, cancellation }
+        for change in Change.allCases {
+            let first = makeClient()
+            defer { KiaChinaAPIClient.invalidateControlToken(accountId: first.accountId) }
+            let started = ControlGate(), release = ControlGate(), finished = ControlGate()
+            let old = Task {
+                try await first.authorizedControlToken(authToken: token) {
+                    started.open()
+                    await release.wait() // Simulate a transport that ignores cancellation.
+                    defer { finished.open() }
+                    if change == .login { throw APIError(message: "fixture failure") }
+                    return try .init(["controlToken": "old"], status: 200)
+                }
+            }
+            await started.wait()
+            if change == .logout { first.invalidateControlToken(authToken: token) }
+            if change == .cancellation {
+                old.cancel()
+                await #expect(throws: CancellationError.self) { try await old.value }
+            }
+            let current = makeClient(pin: change == .pin ? "1111" : "0000", accountId: first.accountId)
+            let session = change == .login
+                ? AuthToken(accessToken: "fixture-new", refreshToken: "", expiresAt: .distantFuture) : token
+            let fresh = try await current.authorizedControlToken(authToken: session) {
+                try .init(["controlToken": "new"], status: 200)
+            }
+            #expect(fresh == "Bearer new")
+            release.open()
+            await finished.wait()
+            await #expect(throws: CancellationError.self) { try await old.value }
+            let cached = try await current.authorizedControlToken(authToken: session) {
+                Issue.record("Late completion cleared the replacement")
+                return try .init(["controlToken": "unexpected"], status: 200)
+            }
+            #expect(cached == fresh)
+        }
+    }
+
     private var token: AuthToken {
         .init(accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAt: .now.addingTimeInterval(1800))
     }
@@ -773,14 +970,35 @@ struct KiaChinaRefreshTests {
               odometer: .init(length: 5000, units: .kilometers))
     }
 
-    private func makeClient(pin: String = "0000") -> KiaChinaAPIClient {
+    private func makeClient(pin: String = "0000", accountId: UUID = UUID(),
+                            deviceId: String = "fixture-device") -> KiaChinaAPIClient {
         let session = URLSessionConfiguration.ephemeral
         session.protocolClasses = [FixtureURLProtocol.self]
-        return KiaChinaAPIClient(
+        let client = KiaChinaAPIClient(
             configuration: .init(region: .china, brand: .kia, username: "fixture", password: "",
-                                 pin: pin, accountId: UUID(), deviceId: "fixture-device"),
+                                 pin: pin, accountId: accountId, deviceId: deviceId),
             urlSession: URLSession(configuration: session)
         )
+        // Even a failed fixture refresh must not look up the app's saved session.
+        client.renewalStore = ChinaCredentialStore(service: "test.refresh." + UUID().uuidString)
+        return client
+    }
+}
+
+/// A single synthetic exchange can be held past cancellation without a clock or transport.
+@MainActor private final class ControlGate {
+    private var isOpen = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+
+    func open() {
+        isOpen = true
+        waiter?.resume()
+        waiter = nil
     }
 }
 

@@ -68,7 +68,7 @@ final class KiaVehicleReadingTests: XCTestCase {
         let rows = KiaVehicleReading.status(try fields(#"""
         {"breakOilStatus":true,"engineOilStatus":true,"washerFluidStatus":true,
          "lowFuelLight":true,"smartKeyBatteryWarning":true,"defrost":true,"deicer":false,
-         "windowOpen":{"frontRight":2},"doorOpen":{"backLeft":3,"frontLeft":0},
+         "windowOpen2":{"frontRight":2},"doorOpen":{"backLeft":true,"frontLeft":0},
          "sunroofOpen":true,"hoodOpen":true,"trunkOpen":true}
         """#))
         XCTAssertEqual(Set(rows.filter { $0.warningIcon != nil }.map(\.title)),
@@ -83,6 +83,26 @@ final class KiaVehicleReadingTests: XCTestCase {
         """#))
         XCTAssertTrue(normal.allSatisfy { $0.warningIcon == nil })
         XCTAssertEqual(normal.first { $0.title == "智能钥匙电池" }?.value, "正常")
+    }
+
+    func testInvalidLegacyCodesCannotRaiseWarnings() throws {
+        let rows = KiaVehicleReading.status(try fields(#"""
+        {"windowOpen":{"frontRight":2},"doorOpen":{"backLeft":3,"frontLeft":0}}
+        """#))
+        XCTAssertEqual(rows.map(\.title), ["车门"])
+        XCTAssertEqual(rows.first?.value, "左前已关闭")
+        XCTAssertNil(rows.first?.warningIcon)
+    }
+
+    func testWindowResponseLabelsPreserveBothRawGroups() throws {
+        let data = Data(#"{"status":{"windowOpen":{"frontLeft":1},"windowOpen2":{"frontLeft":0,"backRight":3}}}"#.utf8)
+        let snapshot = try XCTUnwrap(KiaResponseFields(url: URL(fileURLWithPath: "/status"),
+                                                       method: "GET", status: 200, data: data, date: .now))
+        let rows = Dictionary(uniqueKeysWithValues: snapshot.fields.map { ($0.path, $0) })
+        XCTAssertEqual(rows["status.windowOpen.frontLeft"]?.title, "左前车窗")
+        XCTAssertEqual(rows["status.windowOpen2.frontLeft"]?.title, "左前车窗")
+        XCTAssertEqual(rows["status.windowOpen2.backRight"]?.title, "右后车窗")
+        XCTAssertEqual(rows["status.windowOpen2.backRight"]?.value, "3")
     }
 
     @MainActor

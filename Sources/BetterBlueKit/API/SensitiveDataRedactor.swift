@@ -11,10 +11,15 @@ import Foundation
 
 /// Public utility for redacting sensitive data from JSON strings
 public enum SensitiveDataRedactor {
+    /// Credentials used to authorize the next vehicle operation cannot be
+    /// retained, even when optional diagnostic redaction is disabled.
+    static func isControlAuthorization(_ url: URL?) -> Bool {
+        url?.path.lowercased().hasSuffix("/api/v1/user/pin") == true
+    }
 
     private static let redactionRules: [(pattern: String, replacement: String)] = {
         let tokenKeys = [
-            "access_token", "refresh_token", "accessToken", "refreshToken",
+            "access_token", "refresh_token", "accessToken", "refreshToken", "controlToken", "control_token",
             "serializedAuthToken", "rememberMeToken", "Accesstoken", "Pauth",
             // Canada `vrfypin` returns the PIN-auth token in its body as
             // `pAuth`; only the `Pauth` header spelling was covered.

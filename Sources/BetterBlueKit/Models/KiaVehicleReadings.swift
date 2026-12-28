@@ -169,6 +169,11 @@ public struct KiaVehicleReading: Identifiable, Sendable, Codable, Hashable {
     }
 
     public static func status(_ fields: Fields) -> [Self] {
+        let values = fields["status"]?.objectValue ?? fields
+        return status(values, report: KiaCabinReport(values))
+    }
+
+    static func status(_ fields: Fields, report: KiaCabinReport) -> [Self] {
         var rows = [Self]()
         func add(_ name: String, _ value: String, technical: Bool = false,
                  warning: String? = nil, active: String? = nil) {
@@ -184,7 +189,13 @@ public struct KiaVehicleReading: Identifiable, Sendable, Codable, Hashable {
             add(socTitle, "\(soc)")
         }
         state(fields["engine"], "发动机", "运行中", "已熄火")
-        state(fields["doorLock"], "车门锁", "已上锁", "已解锁")
+        let body = report.body
+        switch body.lockStatus {
+        case .locked: add("车门锁", "已上锁")
+        case .unlocked: add("车门锁", "已解锁")
+        case .unknown:
+            if let raw = fields["doorLock"]?.stringValue { add("车门锁", "含义待确认（\(raw)）", technical: true) }
+        }
         if let level = fields["fuelLevel"]?.intValue, (0...100).contains(level) { add("剩余油量", "\(level)%") }
         for (key, name) in [("dte","剩余续航"),("odometer","累计里程")] {
             if let distance = fields[key]?.objectValue, let raw = distance["value"]?.stringValue,
@@ -193,31 +204,33 @@ public struct KiaVehicleReading: Identifiable, Sendable, Codable, Hashable {
                 add(name, length.formatted() + " " + (unit ?? "（单位未知）"))
             }
         }
-        let positions = [("frontLeft","左前"),("frontRight","右前"),("backLeft","左后"),("backRight","右后")]
-        for (key, name) in [("doorOpen","车门"),("windowOpen","车窗")] {
-            guard let object = fields[key]?.objectValue else { continue }
-            let values = positions.compactMap { k, label -> String? in
-                guard let raw = object[k]?.stringValue else { return nil }
-                guard let open = Int(raw).map({ $0 != 0 }) ?? flag(raw) else { return nil }
-                if open {
-                    let icon = key == "windowOpen" ? (k.hasSuffix("Left") ? "car.window.left" : "car.window.right")
-                        : (k.hasPrefix("front") ? "car.side.front.open" : "car.side.rear.open")
-                    add(label + name, "已打开", warning: icon)
-                }
-                return label + (open ? "已打开" : "已关闭")
+        func openings(_ group: KiaOpeningPositions, windows: Bool) {
+            guard group.hasReading else { return }
+            let name = windows ? "车窗" : "车门"
+            let opened = windows ? "未关" : "已打开"
+            let positions = [
+                ("左前", group.frontLeft, windows ? "car.window.left" : "car.side.front.open"),
+                ("右前", group.frontRight, windows ? "car.window.right" : "car.side.front.open"),
+                ("左后", group.backLeft, windows ? "car.window.left" : "car.side.rear.open"),
+                ("右后", group.backRight, windows ? "car.window.right" : "car.side.rear.open")
+            ]
+            let values = positions.compactMap { label, open, icon -> String? in
+                guard let open else { return nil }
+                if open { add(label + name, opened, warning: icon) }
+                return label + (open ? opened : "已关闭")
             }
-            if !values.isEmpty {
-                let closed = values.count == 4 && values.allSatisfy { $0.hasSuffix("已关闭") }
-                add(name, closed ? "全部关闭" : values.joined(separator: "、"))
-            }
+            add(name, group.anyOpen == false ? "全部关闭" : values.joined(separator: "、"))
         }
-        for (key, title, icon) in [("hoodOpen","引擎盖","car.side.front.open"),
-                                   ("trunkOpen","后备箱","car.side.rear.open"),("sunroofOpen","天窗","sun.max")] {
-            if let open = fields[key]?.stringValue.flatMap(flag) {
+        openings(body.doors, windows: false)
+        openings(body.windows, windows: true)
+        for (open, title, icon) in [(body.hoodOpen,"引擎盖","car.side.front.open"),
+                                    (body.trunkOpen,"后备箱","car.side.rear.open"),(body.sunroofOpen,"天窗","sun.max")] {
+            if let open {
                 add(title, open ? "已打开" : "已关闭", warning: open ? icon : nil)
             }
         }
-        for (key, title, icon) in [("airCtrlOn","空调","fan"),("defrost","前挡除霜","windshield.front.and.heat.waves"),
+        if let on = report.airControlOn { add("空调", on ? "开启" : "关闭", active: on ? "fan" : nil) }
+        for (key, title, icon) in [("defrost","前挡除霜","windshield.front.and.heat.waves"),
                                    ("deicer","雨刷除冰","windshield.front.and.wiper"),
                                    ("steerWheelHeat","方向盘加热","steeringwheel"),
                                    ("sideRearMirrorHeating","后视镜加热","thermometer.medium"),
@@ -231,9 +244,9 @@ public struct KiaVehicleReading: Identifiable, Sendable, Codable, Hashable {
         if let mode = fields["drivingModeState"]?.stringValue, !mode.isEmpty {
             add("驾驶模式原始值", mode, technical: true)
         }
-        if let air = fields["airTemp"]?.objectValue, let raw = air["value"]?.stringValue {
-            if let unit = air["unit"]?.intValue, let degrees = KiaChinaAPIClient.decodeAirTemp(raw, unit: unit) {
-                add("空调设定温度", degrees.formatted() + (unit == 0 ? " ℃" : " ℉"))
+        if fields["airTemp"]?.objectValue?["value"]?.stringValue != nil {
+            if let point = report.setPoint {
+                add("空调设定温度", point.value.formatted() + (point.units == .celsius ? " ℃" : " ℉"))
             } else { add("空调设定温度", "暂无有效读数") }
         }
         if let seats = fields["seatHeaterVentInfo"]?.objectValue {

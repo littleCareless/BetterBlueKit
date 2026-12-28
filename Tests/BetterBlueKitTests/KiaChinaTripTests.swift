@@ -2,6 +2,29 @@ import XCTest
 @testable import BetterBlueKit
 
 final class KiaChinaTripTests: XCTestCase {
+    func testUnreportedMetricsStayDistinctFromRealZeroes() throws {
+        let input: [String: Any] = ["dayTripCnt": true, "tripDrvTime": 2.8, "tripIdleTime": 0, "tripDist": " 0.0 ",
+                                    "tripAvgSpeed": "NaN", "tripMaxSpeed": "inf", "tripHardBreakingTime": "0"]
+        let detail = ChinaTripDetail(dictionary: input)
+        XCTAssertEqual(detail.dayTripCnt, -1)
+        XCTAssertEqual(detail.tripDrvTime, -1)
+        XCTAssertEqual(detail.tripIdleTime, 0)
+        XCTAssertEqual(detail.tripDist, 0)
+        XCTAssertEqual(detail.tripAvgSpeed, -1)
+        XCTAssertEqual(detail.tripMaxSpeed, -1)
+        XCTAssertEqual(detail.tripHardBreakingTime, 0)
+        XCTAssertEqual(detail.tripRapidAccelationTime, -1)
+        XCTAssertEqual(try JSONDecoder().decode(ChinaTripDetail.self, from: JSONEncoder().encode(detail)), detail)
+    }
+
+    func testMissingSegmentMetricsDoNotPlotAsZero() throws {
+        let day: [String: Any] = ["tripDay": "20261211", "tripList": [["tripDist": "3.4"], ["tripDrvTime": "0"]]]
+        let summary = try XCTUnwrap(ChinaTripSummary.parse(from: ["resMsg": ["dayTripList": [day]]]))
+        XCTAssertEqual(summary.dayTripList.first?.tripList.map(\.tripDist), [3.4, -1])
+        XCTAssertEqual(summary.dayTripList.first?.tripList.map(\.tripDrvTime), [-1, 0])
+        XCTAssertNil(ChinaTripSummary.parse(from: ["resMsg": ["tripDist": "NaN", "tripDrvTime": false]]))
+    }
+
     func testTripDetailRequestAlwaysFillsFourNonEmptyFields() {
         let req = ChinaTripDetailRequest(setTripDay: "20261211", setServiceTID: "", tripStartTime: "", tripEndTime: "")
         let dict = req.jsonDictionary

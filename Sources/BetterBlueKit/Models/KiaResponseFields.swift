@@ -79,7 +79,8 @@ public struct KiaResponseFields: Identifiable, Codable, Sendable {
                 switch key {
                 case "frontLeft", "frontRight", "backLeft", "backRight":
                     let position = ["frontLeft":"左前","frontRight":"右前","backLeft":"左后","backRight":"右后"][key] ?? ""
-                    label = position + (path.contains("doorOpen.") ? "车门" : path.contains("windowOpen.") ? "车窗" : "")
+                    let window = path.contains("windowOpen.") || path.contains("windowOpen2.")
+                    label = position + (path.contains("doorOpen.") ? "车门" : window ? "车窗" : "")
                 case "value" where path.contains("odometer."): label = "累计里程"
                 case "value" where path.contains("dte."): label = "剩余续航"
                 default: label = Self.labels[key] ?? KiaVehicleReading.fieldTitle(key) ?? key
@@ -116,6 +117,7 @@ actor KiaResponseArchive {
     static let shared = KiaResponseArchive()
     func record(_ data: Data, _ response: URLResponse, request: URLRequest, account: UUID?) {
         guard let account, let url = request.url, let http = response as? HTTPURLResponse,
+              !SensitiveDataRedactor.isControlAuthorization(url),
               let snapshot = KiaResponseFields(url: url, method: request.httpMethod ?? "GET",
                                                status: http.statusCode, data: data, date: .now) else { return }
         if KiaPageCache(account: account).save(snapshot, as: "response-" + snapshot.id) {

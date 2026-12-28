@@ -120,17 +120,15 @@ extension KiaChinaAPIClient {
         ])
 
         let (data, response) = try await DirectHTTPLog.data(for: request, account: accountId, type: .userCenter, destination: logSink)
-        await KiaResponseArchive.shared.record(data, response, request: request, account: accountId)
-        guard let http = response as? HTTPURLResponse else {
-            throw KiaUserCenterError.serverError(0, "无 HTTP 响应")
+        return try Self.verifiedPINToken(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+
+    nonisolated static func verifiedPINToken(_ data: Data, status: Int) throws -> String {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = try? ControlGrant.validatedToken(json, status: status) else {
+            throw KiaUserCenterError.serverError(status, "未能确认 PIN 校验成功")
         }
-        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        guard (200...299).contains(http.statusCode) else {
-            let msg = (json["errMsg"] as? String) ?? (json["resMsg"] as? String)
-            throw KiaUserCenterError.serverError(http.statusCode, msg)
-        }
-        let payload = (json["resMsg"] as? [String: Any]) ?? json
-        return payload["controlToken"] as? String
+        return token
     }
 
     // MARK: - 4. 微信绑定状态（严格只读，不提供解绑调用）
@@ -172,6 +170,7 @@ extension KiaChinaAPIClient {
     /// 服务端设备登出：`POST /api/v1/spa/devices/logout`。
     /// 带完整 CCSP 业务头（Authorization / ccsp-service-id / ccsp-application-id / ccsp-device-id / Date / SID / offset）。
     public func deviceLogout(authToken: AuthToken) async throws {
+        invalidateControlToken(authToken: authToken)
         let token = authToken.accessToken.hasPrefix("Bearer ")
             ? authToken.accessToken
             : "Bearer \(authToken.accessToken)"

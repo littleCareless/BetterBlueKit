@@ -116,12 +116,13 @@ open class APIClientBase {
         validateStatus: Bool = true
     ) async throws -> (Data, HTTPURLResponse) {
         let startTime = Date()
-        let requestHeaders = request.allHTTPHeaderFields ?? [:]
-        let requestBody = request.httpBody.flatMap { String(data: $0, encoding: .utf8) }
+        let authorizing = SensitiveDataRedactor.isControlAuthorization(request.url)
+        let requestHeaders = authorizing ? [:] : (request.allHTTPHeaderFields ?? [:])
+        let requestBody = authorizing ? nil : request.httpBody.flatMap { String(data: $0, encoding: .utf8) }
 
         // Debug logging
         var requestLog = "[\(apiName)] Sending \(requestType.displayName) request"
-        requestLog += " | URL: \(request.url?.absoluteString ?? "unknown")"
+        requestLog += " | URL: \(authorizing ? "/api/v1/user/pin" : request.url?.absoluteString ?? "unknown")"
         requestLog += " | Method: \(request.httpMethod ?? "unknown")"
         BBLogger.debug(.api, requestLog)
 
@@ -143,7 +144,7 @@ open class APIClientBase {
             } else {
                 (data, response) = try await (session ?? urlSession).data(for: request)
             }
-            if self is KiaChinaAPIClient {
+            if self is KiaChinaAPIClient, !authorizing {
                 await KiaResponseArchive.shared.record(data, response, request: request, account: accountId)
             }
             return try handleSuccessfulRequest(
@@ -174,9 +175,10 @@ open class APIClientBase {
         if let client = self as? KiaChinaAPIClient, let quota = KiaQuota(httpResponse) {
             client.latestQuota = quota
         }
-        let responseHeaders = extractResponseHeaders(from: httpResponse)
-        let responseBody = String(data: data, encoding: .utf8)
-        let apiError = extractAPIError(from: data)
+        let authorizing = SensitiveDataRedactor.isControlAuthorization(context.request.url)
+        let responseHeaders = authorizing ? [:] : extractResponseHeaders(from: httpResponse)
+        let responseBody = authorizing ? nil : String(data: data, encoding: .utf8)
+        let apiError = authorizing ? nil : extractAPIError(from: data)
 
         BBLogger.debug(.api, "[\(apiName)] Response \(httpResponse.statusCode) for \(context.requestType.displayName)")
 
@@ -195,7 +197,8 @@ open class APIClientBase {
         ))
 
         if validateStatus {
-            try validateHTTPResponse(httpResponse, data: data, responseBody: responseBody)
+            try validateHTTPResponse(httpResponse, data: data, responseBody: responseBody,
+                                     isControlAuthorization: authorizing)
         }
 
         return (data, httpResponse)
@@ -227,6 +230,12 @@ open class APIClientBase {
     }
 
     func logHTTPRequest(_ logData: HTTPRequestLogData) {
+        if SensitiveDataRedactor.isControlAuthorization(logData.request.url) {
+            DirectHTTPLog.record(logData.request, account: accountId, type: logData.requestType,
+                                 start: logData.startTime, status: logData.responseStatus,
+                                 failure: logData.error == nil ? nil : "授权请求未完成", destination: logSink)
+            return
+        }
         let duration = Date().timeIntervalSince(logData.startTime)
         let method = logData.request.httpMethod ?? "GET"
         let rawURL = logData.request.url?.absoluteString ?? "Unknown URL"
@@ -257,9 +266,9 @@ open class APIClientBase {
             responseHeaders = redactSensitiveHeaders(logData.responseHeaders)
             responseBody = redactSensitiveData(in: sizedResponseBody)
         } else {
-            requestHeaders = logData.requestHeaders
+            requestHeaders = self is KiaChinaAPIClient ? redactSensitiveHeaders(logData.requestHeaders) : logData.requestHeaders
             requestBody = sizedRequestBody
-            responseHeaders = logData.responseHeaders
+            responseHeaders = self is KiaChinaAPIClient ? redactSensitiveHeaders(logData.responseHeaders) : logData.responseHeaders
             responseBody = sizedResponseBody
         }
 

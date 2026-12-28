@@ -24,7 +24,9 @@ extension APIClientBase {
 
     // MARK: - Error Handling
 
-    func validateHTTPResponse(_ httpResponse: HTTPURLResponse, data: Data, responseBody: String?) throws {
+    func validateHTTPResponse(_ httpResponse: HTTPURLResponse, data: Data, responseBody: String?,
+                              isControlAuthorization: Bool = false) throws {
+        let sensitive = isControlAuthorization || SensitiveDataRedactor.isControlAuthorization(httpResponse.url)
         if self is KiaChinaAPIClient {
             let status = httpResponse.statusCode
             if let error = KiaRemoteFeedback.rejection(status: status, data: data, apiName: apiName) {
@@ -50,18 +52,18 @@ extension APIClientBase {
         // numeric `resCode` — and usually pairs them with an unhelpful HTTP
         // 400. Decode those first so a duplicate/timeout/rate-limit surfaces
         // as a typed, user-facing error instead of "HTTP 400: bad request".
-        try checkCCSPResponseForErrors(data: data)
+        try checkCCSPResponseForErrors(data: data, hideDetails: sensitive)
 
         if httpResponse.statusCode == 401 {
             throw APIError.invalidCredentials(
-                "Authentication expired: \(responseBody ?? "Unknown error")",
+                sensitive ? "授权已过期，请重新登录。" : "Authentication expired: \(responseBody ?? "Unknown error")",
                 apiName: apiName
             )
         }
 
         if httpResponse.statusCode == 502 {
             throw APIError.serverError(
-                "Server error (502): \(responseBody ?? "Unknown error")",
+                sensitive ? "授权服务暂不可用（502）。" : "Server error (502): \(responseBody ?? "Unknown error")",
                 apiName: apiName
             )
         }
@@ -83,7 +85,7 @@ extension APIClientBase {
     /// and their meanings track Home Assistant's `hyundai_kia_connect_api`
     /// `_check_response_for_errors`, which is the reference implementation for
     /// the European Hyundai/Kia API.
-    func checkCCSPResponseForErrors(data: Data) throws {
+    func checkCCSPResponseForErrors(data: Data, hideDetails: Bool = false) throws {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               json["retCode"] as? String == "F",
               let resCode = json["resCode"] as? String else {
@@ -131,13 +133,18 @@ extension APIClientBase {
             )
         default:
             throw APIError(
-                message: "Server returned \(resCode): \(resMsg)",
+                message: hideDetails ? "未能完成车控授权，请检查 PIN 和登录状态。" : "Server returned \(resCode): \(resMsg)",
                 code: 400, apiName: apiName
             )
         }
     }
 
     func handleNetworkError(_ error: Error, context: RequestContext) -> APIError {
+        if SensitiveDataRedactor.isControlAuthorization(context.request.url) {
+            let message = "车控授权请求未完成，请检查网络。"
+            logHTTPRequest(createErrorLogData(context: context, error: message))
+            return APIError(message: message, code: (error as? URLError)?.errorCode, apiName: apiName)
+        }
         logHTTPRequest(createErrorLogData(context: context, error: error.localizedDescription))
         return APIError(message: "Network error: \(error.localizedDescription)",
                         code: (error as? URLError)?.errorCode, apiName: apiName)

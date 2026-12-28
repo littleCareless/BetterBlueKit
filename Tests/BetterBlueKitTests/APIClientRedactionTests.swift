@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 import Testing
 @testable import BetterBlueKit
 
@@ -476,6 +477,59 @@ struct APIClientRedactionTests {
 
 @Suite("APIClientBase Redaction Tests")
 struct APIClientBaseRedactionTests {
+    @MainActor
+    @Test("PIN exchange never stores credentials, response text, or transport details")
+    func controlAuthorizationPrivacy() throws {
+        let body = #"{"resMsg":{"controlToken":"private-control","control_token":"private-control"}}"#
+        #expect(SensitiveDataRedactor.redact(body)?.contains("private-control") == false)
+        for redact in [true, false] {
+            let logs = OSAllocatedUnfairLock(initialState: [HTTPLog]())
+            let client = KiaChinaAPIClient(configuration: .init(
+                region: .china, brand: .kia, username: "", password: "", pin: "", accountId: UUID(),
+                logSink: { item in logs.withLock { $0.append(item) } }, redactPII: redact))
+            func log(_ path: String) throws {
+                let url = try #require(URL(string: "https://example.invalid" + path))
+                var request = URLRequest(url: url)
+                request.httpMethod = "PUT"
+                let headers = ["AuthorizationCCSP": "private-control", "AUTHORIZATION": "Bearer private-control"]
+                client.logHTTPRequest(.init(requestType: .sendCommand, request: request, requestHeaders: headers,
+                    requestBody: "private-pin", responseStatus: 200, responseHeaders: headers, responseBody: body,
+                    error: "private-error", apiError: "private-response", startTime: .now, vin: nil))
+            }
+            try log("/api/v1/user/pin?x=private-query")
+            try log("/api/v2/spa/control/fixture")
+            let records = logs.withLock { $0 }
+            #expect(records.count == 2)
+            let exchange = try #require(records.first)
+            #expect(exchange.responseStatus == 200)
+            #expect(exchange.requestBody == nil && exchange.responseBody == nil)
+            #expect(exchange.requestHeaders.isEmpty && exchange.responseHeaders.isEmpty)
+            let exported = String(decoding: try JSONEncoder().encode(exchange), as: UTF8.self)
+            #expect(!exported.contains("private-"))
+            let control = try #require(records.last)
+            #expect(control.requestHeaders["AuthorizationCCSP"] == "[REDACTED]")
+            #expect(control.responseHeaders["AUTHORIZATION"] == "Bearer [REDACTED]")
+        }
+    }
+
+    @MainActor
+    @Test("PIN exchange error messages never echo server details")
+    func controlAuthorizationErrors() throws {
+        let client = KiaChinaAPIClient(configuration: .init(
+            region: .china, brand: .kia, username: "", password: "", pin: "", accountId: UUID()))
+        let url = try #require(URL(string: "https://example.invalid/api/v1/user/pin"))
+        for status in [200, 401, 502] {
+            let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
+            let body = status == 200 ? #"{"retCode":"F","resCode":"private-code","resMsg":"private-message"}"# : "private-text"
+            do {
+                try client.validateHTTPResponse(response, data: Data(body.utf8), responseBody: body)
+                Issue.record("Expected an authorization error")
+            } catch {
+                #expect(!String(describing: error).contains("private-"))
+                #expect(!error.localizedDescription.contains("private-"))
+            }
+        }
+    }
 
     @MainActor
     @Test("APIClientBase redacts Hyundai Canada sensitive headers")
